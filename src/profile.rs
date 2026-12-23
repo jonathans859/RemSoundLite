@@ -89,6 +89,9 @@ pub struct SavedDevice {
 /// Device ids that follow whatever Windows uses as its default at the time.
 pub const DEFAULT_INPUT_ID: &str = "default:input";
 pub const DEFAULT_OUTPUT_ID: &str = "default:output";
+/// Not a device: what every other program plays, on any output device. Leaves out the audio
+/// received from peers, which a captured output device would send straight back to them.
+pub const OTHER_PROGRAMS_ID: &str = "programs:others";
 
 impl SavedDevice {
     pub fn default_input() -> Self {
@@ -99,10 +102,14 @@ impl SavedDevice {
         Self { id: DEFAULT_OUTPUT_ID.into(), name: "Default output".into() }
     }
 
+    pub fn other_programs() -> Self {
+        Self { id: OTHER_PROGRAMS_ID.into(), name: "All programs except RemSoundLite".into() }
+    }
+
     /// An output (render) device, sent as what it plays. WASAPI endpoint ids carry the data flow
     /// at the start: `{0.0.0.00000000}.{guid}` renders, `{0.0.1.00000000}.{guid}` captures.
     pub fn is_output(&self) -> bool {
-        self.id == DEFAULT_OUTPUT_ID || self.id.starts_with("{0.0.0.")
+        self.id == DEFAULT_OUTPUT_ID || self.id == OTHER_PROGRAMS_ID || self.id.starts_with("{0.0.0.")
     }
 }
 
@@ -433,6 +440,7 @@ mod tests {
     fn devices_are_told_apart_by_their_id() {
         let device = |id: &str| SavedDevice { id: id.into(), name: String::new() };
         assert!(SavedDevice::default_output().is_output());
+        assert!(SavedDevice::other_programs().is_output());
         assert!(!SavedDevice::default_input().is_output());
         assert!(device("{0.0.0.00000000}.{2b2c5a5e-7d0e-4c55-9a2b-6c1d8e3f4a10}").is_output());
         assert!(!device("{0.0.1.00000000}.{8f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f}").is_output());

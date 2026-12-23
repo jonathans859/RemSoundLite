@@ -24,7 +24,8 @@ through the built-in updater, choose **Development builds** in Settings (Ctrl+,)
 ## Features
 
 - **Send** from any input device, or from any output device in loopback (whatever that device is
-  playing). Opus (live or broadcast quality) or uncompressed 24-bit PCM.
+  playing), or from all programs except RemSoundLite, so peers whose audio you play don't hear
+  themselves come back. Opus (live or broadcast quality) or uncompressed 24-bit PCM.
 - **Receive** with a jitter buffer that can tune itself as conditions change.
 - **Peers** found on the local network or added by IP address or host name (a domain or a Tailscale MagicDNS name), protected by a shared password.
 - **Profiles**: save every setting under a name and switch between them (Ctrl+S, Ctrl+Shift+S,

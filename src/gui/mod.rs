@@ -816,8 +816,13 @@ fn rebuild_devices(ui: Ui, state: &Shared) {
     input_rows.extend(
         st.devices.inputs.iter().map(|d| (SavedDevice { id: d.id.clone(), name: d.name.clone() }, d.name.clone())),
     );
-    let mut loopback_rows: Vec<(SavedDevice, String)> =
-        vec![(SavedDevice::default_output(), "Default output".to_string())];
+    let mut loopback_rows: Vec<(SavedDevice, String)> = vec![
+        (SavedDevice::default_output(), "Default output".to_string()),
+        (
+            SavedDevice::other_programs(),
+            "All programs except RemSoundLite, on any output (peers don't hear themselves)".to_string(),
+        ),
+    ];
     loopback_rows.extend(st.devices.outputs.iter().map(|d| {
         (SavedDevice { id: d.id.clone(), name: d.name.clone() }, d.name.clone())
     }));

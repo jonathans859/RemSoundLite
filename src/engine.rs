@@ -77,6 +77,19 @@ pub fn machine_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".to_string())
 }
 
+/// The ticked sources to capture. "All programs except RemSoundLite" already holds what every
+/// output device plays, so an output ticked beside it would only double that sound and bring
+/// the received audio back in.
+fn source_ids(profile: &Profile) -> Vec<String> {
+    let other_programs = profile.sources.iter().any(|d| d.id == profile::OTHER_PROGRAMS_ID);
+    profile
+        .sources
+        .iter()
+        .filter(|d| !other_programs || d.id == profile::OTHER_PROGRAMS_ID || !d.is_output())
+        .map(|d| d.id.clone())
+        .collect()
+}
+
 impl EngineConfig {
     /// `send_only` is the lock-screen service, which never plays anything.
     pub fn from_profile(profile: &Profile, send_only: bool) -> Self {
@@ -92,7 +105,7 @@ impl EngineConfig {
             peers,
             send_enabled: profile.send_enabled,
             receive_enabled: profile.receive_enabled && !send_only,
-            sources: profile.sources.iter().map(|d| d.id.clone()).collect(),
+            sources: source_ids(profile),
             outputs: profile.outputs.iter().map(|d| d.id.clone()).collect(),
             codec: profile.codec,
             packet_size: profile.packet_size,
@@ -1036,6 +1049,16 @@ fn sender_loop(shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::SavedDevice;
+
+    #[test]
+    fn other_programs_replaces_the_ticked_outputs_but_not_the_inputs() {
+        let both = vec![SavedDevice::default_input(), SavedDevice::default_output()];
+        let mut profile = Profile { sources: both, ..Default::default() };
+        assert_eq!(source_ids(&profile), [profile::DEFAULT_INPUT_ID, profile::DEFAULT_OUTPUT_ID]);
+        profile.sources.push(SavedDevice::other_programs());
+        assert_eq!(source_ids(&profile), [profile::DEFAULT_INPUT_ID, profile::OTHER_PROGRAMS_ID]);
+    }
 
     fn encoding(codec: Codec, frame_samples: usize, keys: &Keys) -> Encoding {
         Encoding {
