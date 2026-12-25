@@ -25,6 +25,8 @@ use uuid::Uuid;
 use crate::audio::capture::Capture;
 use crate::audio::jitter::{Artefact, BufferParams};
 use crate::audio::opus;
+use crate::audio::priority::AudioPriority;
+use crate::audio::reader::SourceReader;
 use crate::audio::render::{Output, StreamKey};
 use crate::profile::{self, Codec, PacketSize, Profile};
 use crate::protocol::crypto::{Keys, OVERHEAD, Opener, Sealer};
@@ -512,6 +514,7 @@ struct RecvSession {
 }
 
 fn net_loop(shared: &Shared) {
+    let _priority = AudioPriority::for_this_thread();
     let mut sessions: HashMap<StreamKey, RecvSession> = HashMap::new();
     let mut opener: Option<([u8; 8], Opener)> = None;
     let mut seen_proofs: HashSet<[u8; 12]> = HashSet::new();
@@ -904,6 +907,7 @@ fn random_stream_id() -> u16 {
 }
 
 fn sender_loop(shared: &Shared) {
+    let _priority = AudioPriority::for_this_thread();
     // 1 ms timer resolution, so the 2 ms pacing below holds.
     unsafe {
         windows::Win32::Media::timeBeginPeriod(1);
@@ -912,7 +916,7 @@ fn sender_loop(shared: &Shared) {
     let mut generation = shared.config_generation.load(Ordering::Relaxed);
     let mut encoding: Option<Encoding> = None;
     let mut clock: Option<(Instant, u64)> = None; // (start, frames mixed since)
-    let mut primed: HashMap<String, bool> = HashMap::new();
+    let mut readers: HashMap<String, SourceReader> = HashMap::new();
     let mut accumulator: Vec<f32> = Vec::with_capacity(48_000);
     let mut mix: Vec<f32> = Vec::with_capacity(48_000);
     let mut datagram = Vec::with_capacity(1600);
@@ -1006,27 +1010,7 @@ fn sender_loop(shared: &Shared) {
         mix.resize(due * 2, 0.0);
         for (id, capture) in shared.sources.lock().unwrap().iter() {
             let mut queue = capture.queue.samples.lock().unwrap();
-            let is_primed = primed.entry(id.clone()).or_insert(false);
-            // Each source keeps 10 ms in hand so its own timing wobble never reaches the mix.
-            if !*is_primed {
-                if queue.len() >= 960 {
-                    *is_primed = true;
-                } else {
-                    continue;
-                }
-            }
-            let take = queue.len().min(mix.len());
-            for (slot, sample) in mix.iter_mut().zip(queue.drain(..take)) {
-                *slot += sample;
-            }
-            if take < mix.len() {
-                *is_primed = false;
-            }
-            // Drift the other way: keep no more than 60 ms waiting.
-            if queue.len() > 48 * 60 * 2 {
-                let excess = queue.len() - 48 * 20 * 2;
-                queue.drain(..excess);
-            }
+            readers.entry(id.clone()).or_default().read_into(&mut queue, &mut mix, now);
         }
         accumulator.extend_from_slice(&mix);
 

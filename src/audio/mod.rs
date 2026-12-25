@@ -4,4 +4,6 @@ pub mod capture;
 pub mod devices;
 pub mod jitter;
 pub mod opus;
+pub mod priority;
+pub mod reader;
 pub mod render;

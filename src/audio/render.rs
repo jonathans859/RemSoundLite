@@ -69,6 +69,7 @@ impl Output {
             .name("render".into())
             .spawn(move || {
                 let _ = wasapi::initialize_mta();
+                let _priority = super::priority::AudioPriority::for_this_thread();
                 while !s.load(Ordering::Relaxed) {
                     if let Err(message) = run(device_id.as_deref(), &m, &r, &l, &s) {
                         r.store(false, Ordering::Relaxed);

@@ -42,6 +42,7 @@ impl Capture {
             .name("capture".into())
             .spawn(move || {
                 let _ = wasapi::initialize_mta();
+                let _priority = super::priority::AudioPriority::for_this_thread();
                 while !s.load(Ordering::Relaxed) {
                     if let Err(e) = run(&device_id, &q, &s) {
                         q.running.store(false, Ordering::Relaxed);
