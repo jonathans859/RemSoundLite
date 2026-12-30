@@ -27,7 +27,11 @@ through the built-in updater, choose **Development builds** in Settings (Ctrl+,)
   playing), or from all programs except RemSoundLite, so peers whose audio you play don't hear
   themselves come back. Opus (live or broadcast quality) or uncompressed 24-bit PCM.
 - **Receive** with a jitter buffer that can tune itself as conditions change.
-- **Peers** found on the local network or added by IP address or host name (a domain or a Tailscale MagicDNS name), protected by a shared password.
+- **Peers** found on the local network or added by IP address or host name (a domain or a Tailscale
+  MagicDNS name), protected by a shared password. One list shows every computer once, with its
+  state, however many addresses it has. Tick one to connect, untick it to pause, press Delete to
+  remove it. Audio takes the local network when it can and moves to the VPN when it can't. For
+  that to work both ways, use this version at both ends.
 - **Profiles**: save every setting under a name and switch between them (Ctrl+S, Ctrl+Shift+S,
   Ctrl+P). Launch opens the last one used, or one you pick in Settings, General. Changes can
   be saved after every change, saved on exit (File, Exit without saving changes skips it), or

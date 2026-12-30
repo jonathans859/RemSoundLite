@@ -29,7 +29,7 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
 use crate::engine::{Engine, EngineConfig};
-use crate::presence;
+use crate::{peers, presence};
 use crate::profile::{Profile, service_profile_path};
 
 pub const SERVICE_NAME: &str = "RemSoundLite";
@@ -104,6 +104,7 @@ fn run_service() -> Result<(), String> {
     let path = service_profile_path();
     let mut engine: Option<Engine> = None;
     let mut loaded_at: Option<SystemTime> = None;
+    let mut profile = Profile::default();
     let mut handed_over = false;
     loop {
         let window_open = presence::interactive_app_running();
@@ -118,7 +119,8 @@ fn run_service() -> Result<(), String> {
             let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
             if engine.is_none() || modified != loaded_at {
                 match Profile::load(&path) {
-                    Ok(profile) => {
+                    Ok(loaded) => {
+                        profile = loaded;
                         let config = EngineConfig::from_profile(&profile, true);
                         log(&format!(
                             "sending to {} peer(s) from {} source(s)",
@@ -138,6 +140,14 @@ fn run_service() -> Result<(), String> {
                     }
                 }
                 loaded_at = modified;
+            } else if let Some(running) = &engine {
+                // Follow peers to addresses they've got since the profile was handed over. Only
+                // for this run: the file stays as it was given.
+                let snapshot = running.snapshot();
+                let computers = peers::computers(&snapshot.discovered, &snapshot.incoming);
+                if peers::learn(&mut profile.peers, &computers).changed {
+                    running.apply(EngineConfig::from_profile(&profile, true));
+                }
             }
         }
         if stop_rx.recv_timeout(Duration::from_secs(2)).is_ok() {

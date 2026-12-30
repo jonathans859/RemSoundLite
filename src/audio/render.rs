@@ -2,18 +2,18 @@
 //! playout buffer per output; the render thread mixes them on each device period.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use uuid::Uuid;
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
 use super::jitter::{BufferParams, PlayoutBuffer};
 
-/// One incoming stream: who sent it and which stream id it carried.
-pub type StreamKey = (Ipv4Addr, u16);
+/// One incoming stream: which peer sent it (from whatever address) and which stream id it carried.
+pub type StreamKey = (Uuid, u16);
 
 pub struct StreamSlot {
     pub buffer: PlayoutBuffer,

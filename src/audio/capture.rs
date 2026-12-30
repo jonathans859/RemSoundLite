@@ -156,7 +156,6 @@ mod tests {
     use crate::audio::jitter::{Artefact, BufferParams};
     use crate::audio::render::Output;
     use crate::profile::{DEFAULT_OUTPUT_ID, OTHER_PROGRAMS_ID};
-    use std::net::Ipv4Addr;
     use std::process::Command;
 
     /// Interleaved stereo sine at 48 kHz, starting at frame `from`.
@@ -213,7 +212,7 @@ mod tests {
         let (mut written, mut heard) = (0, [Vec::new(), Vec::new()]);
         while start.elapsed() < Duration::from_secs(5) {
             let due = (start.elapsed().as_secs_f64() * 48_000.0) as usize;
-            output.mix.lock().unwrap().write((Ipv4Addr::LOCALHOST, 1), &sine(OURS, written, due - written));
+            output.mix.lock().unwrap().write((uuid::Uuid::nil(), 1), &sine(OURS, written, due - written));
             written = due;
             for (capture, heard) in [&device, &others].into_iter().zip(&mut heard) {
                 heard.extend(capture.queue.samples.lock().unwrap().drain(..));

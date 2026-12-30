@@ -4,6 +4,9 @@
 //! announcements, heartbeats (ping/pong once a second per ticked peer, for the link state
 //! and round-trip time) and tick proofs. Discovery has its own port (47821).
 //!
+//! A peer is a computer, not an address: all of its addresses are pinged and may send to us,
+//! and one of them gets our audio (see `routes`).
+//!
 //! * Sending: every ticked source is captured into its own queue; a sender thread running on
 //!   the system clock mixes them into one 48 kHz stereo stream, cuts it into frames (Opus or
 //!   24-bit PCM), seals each with AES-256-GCM and sends it to every ticked peer.
@@ -13,7 +16,7 @@
 //! The GUI (or the service) owns one `Engine`, calls `apply` whenever a setting changes and
 //! reads `snapshot` to show what is going on.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +38,7 @@ use crate::protocol::packet::{
     self, AUDIO_PORT, AudioFormat, CODEC_OPUS, CODEC_PCM, CONTROL_STREAM_ID, HEADER_SIZE, HELLO_STREAM_ID, Header,
     MAX_AUDIO_PAYLOAD, PacketType,
 };
+use crate::routes::{self, Link, Network, Route};
 
 const OPUS_BITRATE: i32 = 192_000;
 const FORMAT_INTERVAL: Duration = Duration::from_millis(250);
@@ -47,11 +51,17 @@ const UNREACHABLE_WINDOW: Duration = Duration::from_secs(5);
 const INCOMING_WINDOW: Duration = Duration::from_secs(15);
 /// Tick proofs older or newer than this (peers' clocks aren't synchronised) are refused.
 const TICK_PROOF_SKEW_SECS: i64 = 600;
+/// How often to look at which networks this computer is on.
+const NETWORKS_INTERVAL: Duration = Duration::from_secs(10);
+/// PCM frames remembered as played, so a copy arriving over another address isn't played again.
+const PLAYED_FRAMES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeerTarget {
-    pub address: Ipv4Addr,
+    pub id: Uuid,
     pub name: String,
+    /// Never empty, and no address belongs to two peers.
+    pub addresses: Vec<Ipv4Addr>,
 }
 
 /// Everything the engine needs to know, derived from a profile.
@@ -95,12 +105,14 @@ fn source_ids(profile: &Profile) -> Vec<String> {
 impl EngineConfig {
     /// `send_only` is the lock-screen service, which never plays anything.
     pub fn from_profile(profile: &Profile, send_only: bool) -> Self {
-        let peers = profile
-            .peers
-            .iter()
-            .filter(|p| p.active)
-            .filter_map(|p| Some(PeerTarget { address: p.address.trim().parse().ok()?, name: p.name.clone() }))
-            .collect();
+        let mut peers: Vec<PeerTarget> = Vec::new();
+        for peer in profile.peers.iter().filter(|p| p.active) {
+            let mut addresses = peer.addresses();
+            addresses.retain(|a| !peers.iter().any(|p| p.addresses.contains(a)));
+            if !addresses.is_empty() {
+                peers.push(PeerTarget { id: peer.id, name: peer.label(), addresses });
+            }
+        }
         Self {
             name: machine_name(),
             password: profile.password.clone(),
@@ -119,8 +131,9 @@ impl EngineConfig {
         }
     }
 
-    fn is_peer(&self, address: Ipv4Addr) -> bool {
-        self.peers.iter().any(|p| p.address == address)
+    /// The ticked peer that has this address.
+    fn peer_at(&self, address: Ipv4Addr) -> Option<Uuid> {
+        self.peers.iter().find(|p| p.addresses.contains(&address)).map(|p| p.id)
     }
 }
 
@@ -132,10 +145,22 @@ pub enum Health {
     Unreachable,
 }
 
+/// One address of a ticked peer.
+#[derive(Clone, Debug)]
+pub struct AddressSnapshot {
+    pub address: Ipv4Addr,
+    pub link: Link,
+    /// It answers our pings.
+    pub answers: bool,
+    /// The one our audio goes to.
+    pub in_use: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct PeerSnapshot {
-    pub address: Ipv4Addr,
+    pub id: Uuid,
     pub name: String,
+    pub addresses: Vec<AddressSnapshot>,
     /// Since the first pong after the peer was ticked.
     pub connected_for: Option<Duration>,
     pub rtt_ms: Option<u32>,
@@ -183,7 +208,9 @@ struct PeerState {
     added: Instant,
     first_pong: Option<Instant>,
     last_pong: Option<Instant>,
-    rtt_ms: Option<u32>,
+    routes: Vec<Route>,
+    /// The address our audio goes to.
+    current: Option<Ipv4Addr>,
     their_format: Option<AudioFormat>,
     last_audio: Option<Instant>,
     password_mismatch: bool,
@@ -195,7 +222,8 @@ impl PeerState {
             added: Instant::now(),
             first_pong: None,
             last_pong: None,
-            rtt_ms: None,
+            routes: Vec::new(),
+            current: None,
             their_format: None,
             last_audio: None,
             password_mismatch: false,
@@ -209,7 +237,11 @@ struct Shared {
     keys: Mutex<Option<(String, Keys)>>,
     socket: Mutex<Option<Arc<UdpSocket>>>,
     port_error: Mutex<Option<String>>,
-    peers: Mutex<HashMap<Ipv4Addr, PeerState>>,
+    /// The ticked peers, by `PeerTarget::id`.
+    peers: Mutex<HashMap<Uuid, PeerState>>,
+    /// Where audio goes: the address in use of every ticked peer.
+    targets: Mutex<Vec<Ipv4Addr>>,
+    networks: Mutex<Vec<Network>>,
     incoming: Mutex<HashMap<Ipv4Addr, (Uuid, Instant)>>,
     sources: Mutex<Vec<(String, Capture)>>,
     outputs: Mutex<Vec<(Option<String>, Output)>>,
@@ -241,6 +273,25 @@ impl Shared {
 
     fn keys(&self) -> Option<Keys> {
         self.keys.lock().unwrap().as_ref().map(|(_, k)| k.clone())
+    }
+
+    /// Picks the address to use for every ticked peer. True when any of them changed.
+    fn choose_routes(&self, announcing: &HashSet<Ipv4Addr>) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
+        let mut targets = Vec::new();
+        for state in self.peers.lock().unwrap().values_mut() {
+            let chosen = routes::choose(&state.routes, state.current, announcing, now);
+            changed |= chosen != state.current;
+            state.current = chosen;
+            targets.extend(chosen);
+        }
+        *self.targets.lock().unwrap() = targets;
+        changed
+    }
+
+    fn announcing(&self) -> HashSet<Ipv4Addr> {
+        self.discovery.peers().into_iter().flat_map(|p| p.addresses).collect()
     }
 
     fn buffer_params(&self, config: &EngineConfig) -> BufferParams {
@@ -283,6 +334,8 @@ impl Engine {
             socket: Mutex::new(None),
             port_error: Mutex::new(None),
             peers: Mutex::new(HashMap::new()),
+            targets: Mutex::new(Vec::new()),
+            networks: Mutex::new(routes::networks()),
             incoming: Mutex::new(HashMap::new()),
             sources: Mutex::new(Vec::new()),
             outputs: Mutex::new(Vec::new()),
@@ -341,11 +394,19 @@ impl Engine {
 
         {
             let mut peers = shared.peers.lock().unwrap();
-            peers.retain(|address, _| config.is_peer(*address));
+            let networks = shared.networks.lock().unwrap();
+            peers.retain(|id, _| config.peers.iter().any(|p| p.id == *id));
             for peer in &config.peers {
-                peers.entry(peer.address).or_insert_with(PeerState::new);
+                let state = peers.entry(peer.id).or_insert_with(PeerState::new);
+                state.routes.retain(|r| peer.addresses.contains(&r.address));
+                for address in &peer.addresses {
+                    if !state.routes.iter().any(|r| r.address == *address) {
+                        state.routes.push(Route::new(*address, routes::link(*address, &networks)));
+                    }
+                }
             }
         }
+        shared.choose_routes(&shared.announcing());
 
         let wanted_sources: Vec<String> = if config.send_enabled { config.sources.clone() } else { Vec::new() };
         {
@@ -404,7 +465,7 @@ impl Engine {
                 .peers
                 .iter()
                 .filter_map(|target| {
-                    let state = states.get(&target.address)?;
+                    let state = states.get(&target.id)?;
                     let health = match state.last_pong {
                         Some(t) if now - t < HEALTHY_WINDOW => Health::Healthy,
                         Some(t) if now - t < UNREACHABLE_WINDOW => Health::Stale,
@@ -412,17 +473,24 @@ impl Engine {
                         None if now - state.added < UNREACHABLE_WINDOW => Health::Connecting,
                         None => Health::Unreachable,
                     };
-                    let found = discovered.iter().find(|d| d.address == target.address);
-                    let name = match (target.name.trim(), found) {
-                        ("", Some(d)) => d.name.clone(),
-                        ("", None) => target.address.to_string(),
-                        (name, _) => name.to_string(),
-                    };
+                    let found = discovered.iter().find(|d| d.addresses.iter().any(|a| target.addresses.contains(a)));
+                    let addresses = state
+                        .routes
+                        .iter()
+                        .map(|r| AddressSnapshot {
+                            address: r.address,
+                            link: r.link,
+                            answers: r.works(now),
+                            in_use: state.current == Some(r.address),
+                        })
+                        .collect();
+                    let rtt_ms = state.routes.iter().find(|r| state.current == Some(r.address)).and_then(|r| r.rtt_ms);
                     Some(PeerSnapshot {
-                        address: target.address,
-                        name,
+                        id: target.id,
+                        name: target.name.clone(),
+                        addresses,
                         connected_for: state.first_pong.filter(|_| health != Health::Unreachable).map(|t| now - t),
-                        rtt_ms: state.rtt_ms.filter(|_| health != Health::Unreachable),
+                        rtt_ms: rtt_ms.filter(|_| health != Health::Unreachable),
                         health,
                         their_format: state.their_format.clone(),
                         receiving_their_audio: state.last_audio.is_some_and(|t| now - t < Duration::from_secs(3)),
@@ -466,7 +534,7 @@ impl Engine {
                 let incoming = shared.incoming.lock().unwrap();
                 let mut list: Vec<IncomingPeer> = incoming
                     .iter()
-                    .filter(|(address, (_, seen))| now - *seen < INCOMING_WINDOW && !config.is_peer(**address))
+                    .filter(|(address, (_, seen))| now - *seen < INCOMING_WINDOW && config.peer_at(**address).is_none())
                     .map(|(address, (instance_id, _))| IncomingPeer { address: *address, instance_id: *instance_id })
                     .collect();
                 list.sort_by_key(|p| p.address);
@@ -499,7 +567,7 @@ fn announcement(config: &EngineConfig) -> Announcement {
         name: config.name.clone(),
         can_send: config.send_enabled,
         can_receive: config.receive_enabled,
-        unicast: config.peers.iter().map(|p| p.address).collect(),
+        unicast: config.peers.iter().flat_map(|p| p.addresses.iter().copied()).collect(),
     }
 }
 
@@ -511,6 +579,14 @@ struct RecvSession {
     expected_next: Option<u32>,
     /// PCM frames still being assembled: frame id -> parts.
     pcm_parts: HashMap<u32, Vec<Option<Vec<u8>>>>,
+    /// The last PCM frames played, oldest first.
+    pcm_played: VecDeque<u32>,
+}
+
+impl RecvSession {
+    fn new(format: AudioFormat, decoder: Option<opus::Decoder>) -> Self {
+        Self { format, decoder, expected_next: None, pcm_parts: HashMap::new(), pcm_played: VecDeque::new() }
+    }
 }
 
 fn net_loop(shared: &Shared) {
@@ -543,13 +619,13 @@ fn net_loop(shared: &Shared) {
         };
         let packet = &buf[..n];
         let address = *from.ip();
-        let (is_peer, config_receive) = {
+        let (peer, config_receive) = {
             let config = shared.config.lock().unwrap();
-            (config.is_peer(address), config.receive_enabled)
+            (config.peer_at(address), config.receive_enabled)
         };
         let Some(header) = Header::parse(packet) else { continue };
         let payload = &packet[HEADER_SIZE..];
-        if !is_peer {
+        let Some(peer) = peer else {
             // Someone we haven't ticked: answer pings (as RemSound does, so it can see we're
             // here) and note a valid tick proof as a request to connect. Nothing else.
             match header.packet_type {
@@ -574,7 +650,7 @@ fn net_loop(shared: &Shared) {
                 _ => {}
             }
             continue;
-        }
+        };
         shared.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
         match header.packet_type {
             PacketType::Heartbeat if header.stream_id == CONTROL_STREAM_ID => {
@@ -592,7 +668,7 @@ fn net_loop(shared: &Shared) {
                         continue; // someone else's clock (a relay group), not an answer to us
                     }
                     let mut peers = shared.peers.lock().unwrap();
-                    if let Some(state) = peers.get_mut(&address) {
+                    if let Some(state) = peers.get_mut(&peer) {
                         let now = Instant::now();
                         if state.first_pong.is_none()
                             || state.last_pong.is_none_or(|t| now - t >= UNREACHABLE_WINDOW)
@@ -600,11 +676,9 @@ fn net_loop(shared: &Shared) {
                             state.first_pong = Some(now);
                         }
                         state.last_pong = Some(now);
-                        let rtt = rtt as u32;
-                        state.rtt_ms = Some(match state.rtt_ms {
-                            Some(old) => (old * 7 + rtt * 3) / 10,
-                            None => rtt,
-                        });
+                        if let Some(route) = state.routes.iter_mut().find(|r| r.address == address) {
+                            route.answered(now, rtt as u32);
+                        }
                     }
                 }
             }
@@ -624,29 +698,31 @@ fn net_loop(shared: &Shared) {
                 };
                 {
                     let mut peers = shared.peers.lock().unwrap();
-                    if let Some(state) = peers.get_mut(&address) {
+                    if let Some(state) = peers.get_mut(&peer) {
                         state.password_mismatch = mismatch;
                         state.their_format = Some(format.clone());
                     }
                 }
                 if mismatch || (format.codec != CODEC_OPUS && format.codec != CODEC_PCM) {
-                    sessions.remove(&(address, header.stream_id));
+                    sessions.remove(&(peer, header.stream_id));
                     continue;
                 }
-                let key = (address, header.stream_id);
+                // Keyed by the peer, not the address: a stream that moves to another address goes
+                // on without a gap, and one that arrives over two addresses is played once.
+                let key = (peer, header.stream_id);
                 if sessions.get(&key).is_some_and(|s| s.format.same_stream(&format)) {
                     continue;
                 }
                 // A peer runs one stream at a time: a new stream id replaces its old one.
-                sessions.retain(|(a, _), _| *a != address);
+                sessions.retain(|(p, _), _| *p != peer);
                 let decoder = if format.codec == CODEC_OPUS { opus::Decoder::new().ok() } else { None };
-                sessions.insert(key, RecvSession { format, decoder, expected_next: None, pcm_parts: HashMap::new() });
+                sessions.insert(key, RecvSession::new(format, decoder));
             }
             PacketType::Audio => {
                 if !config_receive {
                     continue;
                 }
-                let key = (address, header.stream_id);
+                let key = (peer, header.stream_id);
                 let Some(session) = sessions.get_mut(&key) else { continue };
                 let Some(keys) = shared.keys() else { continue };
                 if opener.as_ref().is_none_or(|(fp, _)| *fp != keys.fingerprint) {
@@ -663,7 +739,7 @@ fn net_loop(shared: &Shared) {
                         .is_some()
                 };
                 if decoded
-                    && let Some(state) = shared.peers.lock().unwrap().get_mut(&address) {
+                    && let Some(state) = shared.peers.lock().unwrap().get_mut(&peer) {
                         state.last_audio = Some(Instant::now());
                     }
             }
@@ -735,6 +811,9 @@ fn decode_opus(
 /// PCM: collect a frame's parts, open the whole ciphertext, unpack 24-bit samples.
 fn decode_pcm(session: &mut RecvSession, payload: &[u8], opener: &Opener, pcm: &mut Vec<f32>) -> Option<()> {
     let (frame_id, part, parts) = packet::parse_pcm_subheader(payload)?;
+    if session.pcm_played.contains(&frame_id) {
+        return None; // the same frame again, over another address
+    }
     let data = payload[packet::PCM_SUBHEADER_SIZE..].to_vec();
     let complete = {
         let slots = session.pcm_parts.entry(frame_id).or_insert_with(|| vec![None; parts as usize]);
@@ -751,6 +830,10 @@ fn decode_pcm(session: &mut RecvSession, payload: &[u8], opener: &Opener, pcm: &
     }
     let sealed: Vec<u8> = session.pcm_parts.remove(&frame_id)?.into_iter().flatten().flatten().collect();
     let plain = opener.open(&sealed)?;
+    if session.pcm_played.len() >= PLAYED_FRAMES {
+        session.pcm_played.pop_front();
+    }
+    session.pcm_played.push_back(frame_id);
     let channels = session.format.channels.clamp(1, 2) as usize;
     pcm.clear();
     for frame in plain.chunks_exact(3 * channels) {
@@ -774,6 +857,8 @@ fn timer_loop(shared: &Shared) {
     let mut last_ping: Option<Instant> = None;
     let mut last_proof: Option<Instant> = None;
     let mut last_tune = Instant::now();
+    let mut last_networks = Instant::now();
+    let mut announcing = HashSet::new();
     let mut quiet_since = Instant::now();
     let mut last_underruns = 0u64;
     let mut ping_sequence = 0u32;
@@ -785,15 +870,31 @@ fn timer_loop(shared: &Shared) {
         let Some(socket) = shared.socket() else { continue };
         let config = shared.config.lock().unwrap().clone();
 
+        if now - last_networks >= NETWORKS_INTERVAL {
+            last_networks = now;
+            let networks = routes::networks();
+            for state in shared.peers.lock().unwrap().values_mut() {
+                for route in &mut state.routes {
+                    route.link = routes::link(route.address, &networks);
+                }
+            }
+            *shared.networks.lock().unwrap() = networks;
+        }
+
         if last_ping.is_none_or(|t| now - t >= PING_INTERVAL) {
             last_ping = Some(now);
-            for peer in &config.peers {
+            announcing = shared.announcing();
+            for address in config.peers.iter().flat_map(|p| &p.addresses) {
                 ping_sequence = ping_sequence.wrapping_add(1);
                 let mut ping = Vec::with_capacity(HEADER_SIZE + 9);
                 Header::new(PacketType::Heartbeat, CONTROL_STREAM_ID, ping_sequence).write(&mut ping);
                 packet::write_heartbeat(&mut ping, packet::HEARTBEAT_PING, shared.now_ms());
-                shared.send_to(&socket, &ping, peer.address);
+                shared.send_to(&socket, &ping, *address);
             }
+        }
+
+        if shared.choose_routes(&announcing) {
+            last_proof = None; // introduce ourselves at the new address at once
         }
 
         if last_proof.is_none_or(|t| now - t >= TICK_PROOF_INTERVAL)
@@ -803,10 +904,11 @@ fn timer_loop(shared: &Shared) {
                     proof_sealer = Some((keys.fingerprint, Sealer::new(&keys.key)));
                 }
                 let sealer = &mut proof_sealer.as_mut().unwrap().1;
-                for peer in &config.peers {
+                let targets = shared.targets.lock().unwrap().clone();
+                for address in targets {
                     proof_sequence = proof_sequence.wrapping_add(1);
                     let proof = crate::protocol::tick_proof(sealer, shared.instance_id, proof_sequence);
-                    shared.send_to(&socket, &proof, peer.address);
+                    shared.send_to(&socket, &proof, address);
                 }
             }
 
@@ -920,6 +1022,7 @@ fn sender_loop(shared: &Shared) {
     let mut accumulator: Vec<f32> = Vec::with_capacity(48_000);
     let mut mix: Vec<f32> = Vec::with_capacity(48_000);
     let mut datagram = Vec::with_capacity(1600);
+    let mut targets: Vec<Ipv4Addr> = Vec::new();
     while !shared.stop.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(2));
         let current = shared.config_generation.load(Ordering::Relaxed);
@@ -934,7 +1037,8 @@ fn sender_loop(shared: &Shared) {
             clock = None;
             continue;
         };
-        if !config.send_enabled || config.peers.is_empty() || !sources_running {
+        targets.clone_from(&shared.targets.lock().unwrap());
+        if !config.send_enabled || targets.is_empty() || !sources_running {
             clock = None;
             accumulator.clear();
             continue;
@@ -987,8 +1091,8 @@ fn sender_loop(shared: &Shared) {
             datagram.clear();
             Header::new(PacketType::Format, encoding.stream_id, encoding.format_sequence).write(&mut datagram);
             format.write(&mut datagram);
-            for peer in &config.peers {
-                shared.send_to(&socket, &datagram, peer.address);
+            for address in &targets {
+                shared.send_to(&socket, &datagram, *address);
             }
         }
 
@@ -1018,8 +1122,8 @@ fn sender_loop(shared: &Shared) {
         while accumulator.len() >= frame_len {
             let frame: Vec<f32> = accumulator.drain(..frame_len).collect();
             for datagram in encoding.packets(&frame) {
-                for peer in &config.peers {
-                    shared.send_to(&socket, &datagram, peer.address);
+                for address in &targets {
+                    shared.send_to(&socket, &datagram, *address);
                 }
             }
             shared.last_send_ms.store(shared.now_ms().max(1) as u64, Ordering::Relaxed);
@@ -1061,7 +1165,7 @@ mod tests {
 
     fn session(format: AudioFormat) -> RecvSession {
         let decoder = (format.codec == CODEC_OPUS).then(|| opus::Decoder::new().unwrap());
-        RecvSession { format, decoder, expected_next: None, pcm_parts: HashMap::new() }
+        RecvSession::new(format, decoder)
     }
 
     fn ramp(frames: usize) -> Vec<f32> {
@@ -1089,6 +1193,10 @@ mod tests {
                 done = decode_pcm(&mut receiver, &datagram[HEADER_SIZE..], &opener, &mut pcm).is_some();
             }
             assert!(done);
+            assert!(
+                datagrams.iter().all(|d| decode_pcm(&mut receiver, &d[HEADER_SIZE..], &opener, &mut Vec::new()).is_none()),
+                "the same frame over another address is not played again"
+            );
             assert_eq!(pcm.len(), frame.len());
             for (a, b) in pcm.iter().zip(&frame) {
                 assert!((a - b).abs() < 1e-5);
@@ -1114,6 +1222,10 @@ mod tests {
             assert!(decode_opus(&mut receiver, header.sequence, &datagrams[0][HEADER_SIZE..], &opener, &mut pcm, |s| {
                 written += s.len()
             }));
+            // The same packet over another address is not played again.
+            assert!(!decode_opus(&mut receiver, header.sequence, &datagrams[0][HEADER_SIZE..], &opener, &mut pcm, |s| {
+                written += s.len()
+            }));
         }
         // Nine packets arrived, and the tenth frame's worth came back through FEC.
         assert_eq!(written, 10 * 480 * 2);
@@ -1135,7 +1247,7 @@ mod network_tests {
     #[ignore]
     fn heartbeats_over_the_real_port() {
         let mut profile = Profile { password: "pw".into(), ..Default::default() };
-        profile.peers.push(crate::profile::SavedPeer { name: "me".into(), address: "127.0.0.1".into(), active: true });
+        profile.peers.push(crate::profile::SavedPeer::new(Ipv4Addr::LOCALHOST, true));
         profile.receive_enabled = false;
         let engine = Engine::start(EngineConfig::from_profile(&profile, true));
         let deadline = Instant::now() + Duration::from_secs(10);

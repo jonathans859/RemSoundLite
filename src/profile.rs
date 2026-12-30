@@ -3,9 +3,11 @@
 //! from `%ProgramData%\RemSoundLite\service-profile.json`.
 
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::audio::jitter::Artefact;
 
@@ -72,12 +74,87 @@ pub const ARTEFACTS: [(Artefact, &str); 2] = [
     (Artefact::Click, "Click \u{2014} no concealment, raw zero-fill click"),
 ];
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// One computer, with every address it has been seen at (see `peers`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedPeer {
+    /// Ours alone, to tell peers apart while names and addresses change. Profiles from before
+    /// peers had several addresses don't have one.
+    #[serde(default = "Uuid::new_v4")]
+    pub id: Uuid,
+    /// The name you gave it; empty to use the one it announces.
     pub name: String,
+    /// The name it last announced.
+    #[serde(default)]
+    pub announced: String,
+    /// The address it was added with. Empty when another computer has that address now and no
+    /// other is known. Kept apart from the rest so older versions can still read the profile.
     pub address: String,
+    /// Its other addresses, learned while it was on the network.
+    #[serde(default)]
+    pub other_addresses: Vec<String>,
     /// Ticked: we send to it, ping it and accept its audio.
     pub active: bool,
+}
+
+impl SavedPeer {
+    pub fn new(address: Ipv4Addr, active: bool) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: String::new(),
+            announced: String::new(),
+            address: address.to_string(),
+            other_addresses: Vec::new(),
+            active,
+        }
+    }
+
+    /// Every address, the one it was added with first.
+    pub fn addresses(&self) -> Vec<Ipv4Addr> {
+        let mut out: Vec<Ipv4Addr> = Vec::new();
+        for address in std::iter::once(&self.address).chain(&self.other_addresses) {
+            if let Ok(address) = address.trim().parse()
+                && !out.contains(&address)
+            {
+                out.push(address);
+            }
+        }
+        out
+    }
+
+    pub fn has_address(&self, address: Ipv4Addr) -> bool {
+        self.addresses().contains(&address)
+    }
+
+    fn set_addresses(&mut self, addresses: &[Ipv4Addr]) {
+        self.address = addresses.first().map(Ipv4Addr::to_string).unwrap_or_default();
+        self.other_addresses = addresses.iter().skip(1).map(Ipv4Addr::to_string).collect();
+    }
+
+    pub fn add_address(&mut self, address: Ipv4Addr) {
+        let mut addresses = self.addresses();
+        if !addresses.contains(&address) {
+            addresses.push(address);
+            self.set_addresses(&addresses);
+        }
+    }
+
+    pub fn remove_address(&mut self, address: Ipv4Addr) {
+        let mut addresses = self.addresses();
+        if addresses.contains(&address) {
+            addresses.retain(|a| *a != address);
+            self.set_addresses(&addresses);
+        }
+    }
+
+    /// What it's called: the name you gave it, else the name it announces, else its address.
+    pub fn label(&self) -> String {
+        [&self.name, &self.announced, &self.address]
+            .into_iter()
+            .map(|text| text.trim())
+            .find(|text| !text.is_empty())
+            .unwrap_or("Unknown peer")
+            .to_string()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +195,8 @@ impl SavedDevice {
 pub struct Profile {
     pub password: String,
     pub peers: Vec<SavedPeer>,
+    /// Peers you removed: never accepted automatically, until you add them again.
+    pub removed_peers: Vec<SavedPeer>,
     pub send_enabled: bool,
     pub receive_enabled: bool,
     /// Ticked sources: input devices, and output devices captured in loopback.
@@ -127,7 +206,7 @@ pub struct Profile {
     /// Volume of received audio, 0-100 percent.
     pub volume: u8,
     /// Peers that tick you (and prove they hold the password) are added and ticked at once,
-    /// rather than waiting in the discovered list for you to tick them.
+    /// rather than waiting in the peers list for you to tick them.
     pub auto_accept: bool,
     pub codec: Codec,
     pub packet_size: PacketSize,
@@ -142,6 +221,7 @@ impl Default for Profile {
         Self {
             password: String::new(),
             peers: Vec::new(),
+            removed_peers: Vec::new(),
             send_enabled: true,
             receive_enabled: true,
             sources: Vec::new(),
@@ -425,7 +505,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("remsoundlite-test-{}", std::process::id()));
         let path = dir.join("p.json");
         let mut profile = Profile { password: "secret".into(), jitter_ms: 120, ..Default::default() };
-        profile.peers.push(SavedPeer { name: "hermes".into(), address: "100.110.55.121".into(), active: true });
+        let mut peer = SavedPeer::new("100.110.55.121".parse().unwrap(), true);
+        peer.add_address("192.168.1.20".parse().unwrap());
+        profile.peers.push(peer);
         profile.save(&path).unwrap();
         assert_eq!(Profile::load(&path).unwrap(), profile);
         std::fs::write(&path, r#"{"password":"x","jitter_ms":5}"#).unwrap();
@@ -434,6 +516,15 @@ mod tests {
         assert_eq!(partial.jitter_ms, MIN_JITTER_MS);
         assert_eq!(partial.smoothness, 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peers_from_before_they_had_several_addresses_load() {
+        let old = r#"{"name":"","address":"192.168.1.20","active":true}"#;
+        let peer: SavedPeer = serde_json::from_str(old).unwrap();
+        assert!(peer.active && !peer.id.is_nil());
+        assert_eq!(peer.label(), "192.168.1.20");
+        assert_eq!(peer.addresses(), [Ipv4Addr::new(192, 168, 1, 20)]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Speaking through the running screen reader (NVDA, JAWS, Narrator...) with prismer.
 //!
-//! Only for things the focus doesn't already say: an item ticked in one list showing up in
-//! another, a rename, a peer connecting or dropping, a toggle made from the tray menu.
+//! Only for things the focus doesn't already say: a rename, a peer connecting or dropping, a
+//! toggle made from the tray menu.
 //! Screen readers only: if none is running, nothing is said (prism would otherwise fall back
 //! to a plain Windows voice talking over the user's own setup).
 

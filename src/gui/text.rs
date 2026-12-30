@@ -6,10 +6,12 @@
 //! screen reader isn't disturbed by a ping or a byte counter moving.
 
 use std::fmt::Write;
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use crate::engine::{Health, PeerSnapshot, Snapshot};
-use crate::profile::{Codec, Profile};
+use crate::peers::Computer;
+use crate::profile::{Codec, Profile, SavedPeer};
 use crate::service::Firewall;
 use crate::protocol::packet::{AudioFormat, CODEC_OPUS};
 
@@ -98,10 +100,49 @@ fn peer_total_ms(peer: &PeerSnapshot, snapshot: &Snapshot) -> Option<f32> {
     Some(rtt / 2.0 + snapshot.jitter_ms as f32 + hardware_ms(snapshot))
 }
 
-pub fn peer_details(peer: &PeerSnapshot, profile: &Profile, snapshot: &Snapshot) -> (String, String) {
+/// The name you gave a peer, if any, and the one the computer announces, if it's known.
+fn names(saved: &SavedPeer) -> String {
+    let (given, announced) = (saved.name.trim(), saved.announced.trim());
     let mut text = String::new();
-    let _ = writeln!(text, "Machine name: {}", peer.name);
-    let _ = writeln!(text, "Address: {}", peer.address);
+    if !given.is_empty() {
+        let _ = writeln!(text, "Name: {given}");
+    }
+    if !announced.is_empty() {
+        let _ = writeln!(text, "Machine name: {announced}");
+    }
+    text
+}
+
+/// "Address: x" or "Addresses: x, y".
+fn address_list(addresses: &[Ipv4Addr]) -> String {
+    let list: Vec<String> = addresses.iter().map(Ipv4Addr::to_string).collect();
+    match list.len() {
+        0 => "Address: unknown".to_string(),
+        1 => format!("Address: {}", list[0]),
+        _ => format!("Addresses: {}", list.join(", ")),
+    }
+}
+
+/// A line for each address of a ticked peer: the one in use, and what the others do.
+fn address_lines(peer: &PeerSnapshot) -> String {
+    let mut text = String::new();
+    for address in &peer.addresses {
+        let what = match (address.in_use, address.answers) {
+            (true, true) => "Address in use",
+            (true, false) => "Trying address",
+            (false, true) => "Also answers at",
+            (false, false) => "Not answering at",
+        };
+        let line = format!("{what}: {}, {}\n", address.address, address.link.label());
+        // The one in use first.
+        if address.in_use { text.insert_str(0, &line) } else { text.push_str(&line) }
+    }
+    text
+}
+
+pub fn peer_details(saved: &SavedPeer, peer: &PeerSnapshot, profile: &Profile, snapshot: &Snapshot) -> (String, String) {
+    let mut text = names(saved);
+    text.push_str(&address_lines(peer));
     match peer.connected_for {
         Some(d) => {
             let _ = writeln!(text, "Connected for: {}", duration_short(d));
@@ -141,10 +182,11 @@ pub fn peer_details(peer: &PeerSnapshot, profile: &Profile, snapshot: &Snapshot)
         "nothing".to_string()
     };
     let _ = write!(text, "Their audio: {theirs}");
+    let in_use = peer.addresses.iter().find(|a| a.in_use).map(|a| a.address);
     let key = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
-        peer.name,
-        peer.address,
+        "{}|{in_use:?}{}|{}|{}|{}|{}|{}",
+        names(saved),
+        peer.addresses.len(),
         health_word(peer.health),
         sending,
         receiving,
@@ -154,21 +196,37 @@ pub fn peer_details(peer: &PeerSnapshot, profile: &Profile, snapshot: &Snapshot)
     (text, key)
 }
 
-pub fn candidate_details(name: &str, address: std::net::Ipv4Addr, offers: Option<(bool, bool)>, wants: bool) -> (String, String) {
-    let offers = match offers {
+/// A saved peer that isn't connected and isn't trying to: unticked, or without an address.
+pub fn idle_peer_details(saved: &SavedPeer, computer: Option<&Computer>) -> String {
+    let addresses = saved.addresses();
+    let state = if saved.active && addresses.is_empty() {
+        "Not found: another computer has its last address now. It connects when it's on the network again."
+    } else if saved.active {
+        "Connecting."
+    } else if computer.is_some_and(|c| c.wants.is_some()) {
+        "Paused. It wants to connect: tick it to accept."
+    } else {
+        "Paused: tick it to connect."
+    };
+    format!("{}{}\n{state}", names(saved), address_list(&addresses))
+}
+
+/// A computer on the network that isn't one of your peers.
+pub fn found_details(computer: &Computer) -> String {
+    let offers = match computer.offers {
         Some((true, true)) => "On the network, sending and receiving audio.",
         Some((true, false)) => "On the network, sending audio only.",
         Some((false, true)) => "On the network, receiving audio only.",
         Some((false, false)) => "On the network, neither sending nor receiving audio.",
         None => "Not announcing itself on the network.",
     };
-    let request = if wants {
+    let request = if computer.wants.is_some() {
         "It has connected to you with your password and is waiting to be accepted. Tick it to accept."
     } else {
-        "Not connected. Tick it to move it to your connected peers."
+        "Not one of your peers yet. Tick it to connect."
     };
-    let text = format!("Machine name: {name}\nAddress: {address}\n{offers}\n{request}");
-    (text.clone(), text)
+    let name = if computer.name.is_empty() { "unknown" } else { &computer.name };
+    format!("Machine name: {name}\n{}\n{offers}\n{request}", address_list(&computer.addresses))
 }
 
 pub struct Rates {
@@ -190,7 +248,7 @@ pub fn connection_status(
     let connected: Vec<&PeerSnapshot> =
         snapshot.peers.iter().filter(|p| matches!(p.health, Health::Healthy | Health::Stale)).collect();
     if snapshot.peers.is_empty() {
-        text.push_str("No peers ticked. Tick a discovered peer, or add one by address or name.\n");
+        text.push_str("No peers ticked. Tick one in the peers list, or add one by address or name.\n");
     } else if connected.is_empty() {
         let _ = writeln!(
             text,
@@ -302,6 +360,8 @@ pub fn codec_index(codec: Codec) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::AddressSnapshot;
+    use crate::routes::Link;
 
     #[test]
     fn durations_read_naturally() {
@@ -316,6 +376,43 @@ mod tests {
     fn units() {
         assert_eq!(kilobytes(25_400.0), "25.4 kB/s");
         assert_eq!(megabytes(20_800_000), "20.8 MB");
+    }
+
+    #[test]
+    fn details_name_every_address_and_the_one_in_use_first() {
+        let mut saved = SavedPeer::new(Ipv4Addr::new(100, 64, 0, 20), true);
+        saved.add_address(Ipv4Addr::new(192, 168, 1, 20));
+        saved.announced = "hermes".into();
+        assert_eq!(
+            idle_peer_details(&saved, None),
+            "Machine name: hermes\nAddresses: 100.64.0.20, 192.168.1.20\nConnecting."
+        );
+        let address = |address, link, in_use| AddressSnapshot { address, link, answers: true, in_use };
+        let peer = PeerSnapshot {
+            id: saved.id,
+            name: saved.label(),
+            addresses: vec![
+                address(Ipv4Addr::new(100, 64, 0, 20), Link::Vpn, false),
+                address(Ipv4Addr::new(192, 168, 1, 20), Link::Local, true),
+            ],
+            connected_for: None,
+            rtt_ms: Some(3),
+            health: Health::Healthy,
+            their_format: None,
+            receiving_their_audio: false,
+            password_mismatch: false,
+            can_receive: Some(true),
+        };
+        let (text, _) = peer_details(&saved, &peer, &Profile::default(), &Snapshot::default());
+        let lines: Vec<&str> = text.lines().take(3).collect();
+        assert_eq!(
+            lines,
+            [
+                "Machine name: hermes",
+                "Address in use: 192.168.1.20, local network",
+                "Also answers at: 100.64.0.20, VPN",
+            ]
+        );
     }
 
     #[test]
