@@ -30,8 +30,8 @@ through the built-in updater, choose **Development builds** in Settings (Ctrl+,)
 - **Peers** found on the local network or added by IP address or host name (a domain or a Tailscale
   MagicDNS name), protected by a shared password. One list shows every computer once, with its
   state, however many addresses it has. Tick one to connect, untick it to pause, press Delete to
-  remove it. Audio takes the local network when it can and moves to the VPN when it can't. For
-  that to work both ways, use this version at both ends.
+  remove it. Audio takes the local network when it can and moves to the VPN when it can't. An older
+  version at the other end gets it at the address that one has for you.
 - **Status in words**: for each peer, whether you receive its audio and it gets yours, and if not,
   why: not ticked at the other end, a switch that's off, another password, a sound device that
   isn't connected, or just silence.

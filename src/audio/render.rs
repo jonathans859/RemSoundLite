@@ -53,6 +53,10 @@ pub struct Output {
     /// The name of the device it plays on, or tried to.
     pub device: Arc<Mutex<Option<String>>>,
     pub running: Arc<AtomicBool>,
+    /// The id of the device it plays on, which for the default output is whichever that was.
+    pub device_id: Arc<Mutex<Option<String>>>,
+    /// Set to open the device again: the default output is another one now.
+    pub reopen: Arc<AtomicBool>,
     /// The device's own share of the delay: its shared-mode buffer.
     pub latency_ms: Arc<Mutex<f32>>,
     stop: Arc<AtomicBool>,
@@ -68,7 +72,9 @@ impl Output {
         let running = Arc::new(AtomicBool::new(false));
         let latency_ms = Arc::new(Mutex::new(20.0));
         let stop = Arc::new(AtomicBool::new(false));
+        let (opened, reopen) = (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
         let (m, e, d) = (mix.clone(), error.clone(), device.clone());
+        let (o, again) = (opened.clone(), reopen.clone());
         let (r, l, s) = (running.clone(), latency_ms.clone(), stop.clone());
         let thread = thread::Builder::new()
             .name("render".into())
@@ -76,7 +82,7 @@ impl Output {
                 let _ = wasapi::initialize_mta();
                 let _priority = super::priority::AudioPriority::for_this_thread();
                 while !s.load(Ordering::Relaxed) {
-                    if let Err(message) = run(device_id.as_deref(), &d, &m, &r, &l, &s) {
+                    if let Err(message) = run(device_id.as_deref(), &d, &o, &m, &r, &l, &s, &again) {
                         r.store(false, Ordering::Relaxed);
                         *e.lock().unwrap() = Some(message);
                         for _ in 0..10 {
@@ -90,7 +96,7 @@ impl Output {
                 r.store(false, Ordering::Relaxed);
             })
             .expect("spawning the render thread");
-        Self { mix, error, device, running, latency_ms, stop, thread: Some(thread) }
+        Self { mix, error, device, running, device_id: opened, reopen, latency_ms, stop, thread: Some(thread) }
     }
 }
 
@@ -103,21 +109,26 @@ impl Drop for Output {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     device_id: Option<&str>,
     name: &Mutex<Option<String>>,
+    opened: &Mutex<Option<String>>,
     mix: &Mutex<OutputMix>,
     running: &AtomicBool,
     latency_ms: &Mutex<f32>,
     stop: &AtomicBool,
+    reopen: &AtomicBool,
 ) -> Result<(), String> {
+    reopen.store(false, Ordering::Relaxed);
     let enumerator = DeviceEnumerator::new().map_err(|e| describe("looking for it", &e))?;
     let device = match device_id {
         Some(id) => enumerator.get_device(id),
-        None => enumerator.get_default_device(&Direction::Render),
+        None => super::devices::default_device(&enumerator, &Direction::Render),
     }
     .map_err(|e| describe("looking for it", &e))?;
     *name.lock().unwrap() = device.get_friendlyname().ok();
+    *opened.lock().unwrap() = device.get_id().ok();
     let mut client = device.get_iaudioclient().map_err(|e| describe("opening it", &e))?;
     let format = WaveFormat::new(32, 32, &SampleType::Float, 48_000, 2, None);
     let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 200_000 };
@@ -135,7 +146,7 @@ fn run(
     let mut bytes: Vec<u8> = Vec::with_capacity(buffer_frames as usize * 8);
     let mut volume;
     let result = loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || reopen.load(Ordering::Relaxed) {
             break Ok(());
         }
         if event.wait_for_event(200).is_err() {

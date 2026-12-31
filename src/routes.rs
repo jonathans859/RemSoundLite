@@ -1,6 +1,11 @@
 //! Which of a peer's addresses to use. Every address of a ticked peer is pinged once a second;
 //! audio goes to one of them: the local network if the peer answers there, else whatever does.
 //! It stays there until that stops answering, or until something better has worked for a while.
+//!
+//! An answer alone doesn't make an address good: a computer answers pings from anyone, but plays
+//! only what comes from an address it has for us. An older version, or RemSound itself, may have
+//! just our VPN address, and drops what we send to it over the local network. What shows that it
+//! knows us there is that it pings us from there: it only pings the addresses of its own peers.
 
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
@@ -8,6 +13,8 @@ use std::time::{Duration, Instant};
 
 /// An address counts as working for this long after its last answer to a ping.
 const WORKING: Duration = Duration::from_secs(3);
+/// The peer counts as calling us from an address for this long after its last ping from there.
+const CALLING: Duration = Duration::from_secs(6);
 /// A better address has to answer this long without a break before audio moves to it, so a
 /// weak Wi-Fi connection doesn't make it jump back and forth.
 const SETTLED: Duration = Duration::from_secs(15);
@@ -91,12 +98,14 @@ pub struct Route {
     /// Since when it has been answering without a break.
     pub working_since: Option<Instant>,
     pub last_pong: Option<Instant>,
+    /// When the peer last pinged us from here.
+    pub last_call: Option<Instant>,
     pub rtt_ms: Option<u32>,
 }
 
 impl Route {
     pub fn new(address: Ipv4Addr, link: Link) -> Self {
-        Self { address, link, working_since: None, last_pong: None, rtt_ms: None }
+        Self { address, link, working_since: None, last_pong: None, last_call: None, rtt_ms: None }
     }
 
     pub fn answered(&mut self, now: Instant, rtt: u32) {
@@ -110,6 +119,15 @@ impl Route {
         });
     }
 
+    /// The peer pinged us from this address.
+    pub fn called(&mut self, now: Instant) {
+        self.last_call = Some(now);
+    }
+
+    fn calls(&self, now: Instant) -> bool {
+        self.last_call.is_some_and(|t| now.saturating_duration_since(t) < CALLING)
+    }
+
     pub fn works(&self, now: Instant) -> bool {
         self.last_pong.is_some_and(|t| now.saturating_duration_since(t) < WORKING)
     }
@@ -119,12 +137,15 @@ impl Route {
 /// answer nowhere (yet).
 pub fn choose(routes: &[Route], current: Option<Ipv4Addr>, announcing: &HashSet<Ipv4Addr>, now: Instant) -> Option<Ipv4Addr> {
     let current = current.and_then(|address| routes.iter().find(|r| r.address == address));
-    let best = routes.iter().filter(|r| r.works(now)).min_by_key(|r| (r.link, r.rtt_ms));
+    // Where it calls from, if it does so anywhere: elsewhere it may not know us (yet).
+    let any_calls = routes.iter().any(|r| r.works(now) && r.calls(now));
+    let good = |r: &Route| r.works(now) && (r.calls(now) || !any_calls);
+    let best = routes.iter().filter(|r| good(r)).min_by_key(|r| (r.link, r.rtt_ms));
     match (current, best) {
-        (Some(current), Some(_)) if current.works(now) => {
+        (Some(current), Some(_)) if good(current) => {
             let settled = |r: &&Route| {
                 r.link < current.link
-                    && r.works(now)
+                    && good(r)
                     && r.working_since.is_some_and(|t| now.saturating_duration_since(t) >= SETTLED)
             };
             let better = routes.iter().filter(settled).min_by_key(|r| (r.link, r.rtt_ms));
@@ -187,6 +208,25 @@ mod tests {
         answer_every_second(&mut routes[0], start, 40..50);
         assert_eq!(choose(&routes, Some(VPN), &none, at(49)), Some(VPN), "the local network is too new");
         answer_every_second(&mut routes[0], start, 50..60);
+        assert_eq!(choose(&routes, Some(VPN), &none, at(59)), Some(LAN));
+    }
+
+    #[test]
+    fn audio_goes_where_the_peer_knows_us() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let none = HashSet::new();
+        let mut routes = [Route::new(LAN, Link::Local), Route::new(VPN, Link::Vpn)];
+        // It answers at both, but only has our VPN address.
+        for route in &mut routes {
+            answer_every_second(route, start, 0..60);
+        }
+        assert_eq!(choose(&routes, Some(LAN), &none, at(59)), Some(LAN), "it hasn't ticked us at all: as good as any");
+        routes[1].called(at(58));
+        assert_eq!(choose(&routes, Some(LAN), &none, at(59)), Some(VPN));
+        assert_eq!(choose(&routes, Some(VPN), &none, at(59)), Some(VPN), "never back while it doesn't call from there");
+        // Then it learns the other one.
+        routes[0].called(at(59));
         assert_eq!(choose(&routes, Some(VPN), &none, at(59)), Some(LAN));
     }
 

@@ -1,6 +1,23 @@
 //! Listing Windows audio endpoints with WASAPI.
 
-use wasapi::{DeviceEnumerator, Direction};
+use wasapi::{Device, DeviceEnumerator, Direction};
+
+/// Stands in for Windows' default output in tests, so they needn't change the real one.
+#[cfg(test)]
+pub static TEST_DEFAULT_OUTPUT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn default_device(enumerator: &DeviceEnumerator, direction: &Direction) -> Result<Device, wasapi::WasapiError> {
+    #[cfg(test)]
+    if let (Direction::Render, Some(id)) = (direction, TEST_DEFAULT_OUTPUT.lock().unwrap().as_deref()) {
+        return enumerator.get_device(id);
+    }
+    enumerator.get_default_device(direction)
+}
+
+/// The id of Windows' default device now. The calling thread needs COM.
+pub fn default_id(direction: &Direction) -> Option<String> {
+    default_device(&DeviceEnumerator::new().ok()?, direction).ok()?.get_id().ok()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {

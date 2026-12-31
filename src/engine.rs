@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::audio::capture::Capture;
+use crate::audio::devices;
 use crate::audio::jitter::{Artefact, BufferParams};
 use crate::audio::opus;
 use crate::audio::priority::AudioPriority;
@@ -59,6 +60,8 @@ const TICKED_WINDOW: Duration = Duration::from_secs(16);
 const SILENCE_PEAK: f32 = 0.0001;
 /// ...and is worth mentioning once it has lasted this long.
 const SILENCE_AFTER: Duration = Duration::from_secs(10);
+/// How often to look at which devices are Windows' default ones.
+const DEFAULTS_INTERVAL: Duration = Duration::from_secs(1);
 /// How often to look at which networks this computer is on.
 const NETWORKS_INTERVAL: Duration = Duration::from_secs(10);
 /// PCM frames remembered as played, so a copy arriving over another address isn't played again.
@@ -391,6 +394,8 @@ impl Engine {
         engine.threads.push(thread::Builder::new().name("timers".into()).spawn(move || timer_loop(&s)).unwrap());
         let s = shared.clone();
         engine.threads.push(thread::Builder::new().name("sender".into()).spawn(move || sender_loop(&s)).unwrap());
+        let s = shared.clone();
+        engine.threads.push(thread::Builder::new().name("defaults".into()).spawn(move || defaults_loop(&s)).unwrap());
         engine.reconcile(None, &config);
         engine
     }
@@ -717,6 +722,10 @@ fn net_loop(shared: &Shared) {
             PacketType::Heartbeat if header.stream_id == CONTROL_STREAM_ID => {
                 let Some((kind, stamp)) = packet::parse_heartbeat(payload) else { continue };
                 if kind == packet::HEARTBEAT_PING {
+                    if let Some(state) = shared.peers.lock().unwrap().get_mut(&peer)
+                        && let Some(route) = state.routes.iter_mut().find(|r| r.address == address) {
+                            route.called(Instant::now());
+                        }
                     let mut reply = Vec::with_capacity(HEADER_SIZE + 9);
                     Header::new(PacketType::Heartbeat, CONTROL_STREAM_ID, header.sequence).write(&mut reply);
                     packet::write_heartbeat(&mut reply, packet::HEARTBEAT_PONG, stamp);
@@ -1033,6 +1042,42 @@ fn timer_loop(shared: &Shared) {
             }
             last_underruns = underruns;
         }
+    }
+}
+
+/// Moves what plays on or captures a default device along when Windows' default changes. Windows
+/// doesn't do so itself: a stream stays on its device for as long as that exists. A thread of
+/// its own, because asking can take long while devices come and go.
+fn defaults_loop(shared: &Shared) {
+    let _ = wasapi::initialize_mta();
+    let mut last = Instant::now();
+    while !shared.stop.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(100));
+        if last.elapsed() < DEFAULTS_INTERVAL {
+            continue;
+        }
+        let output = devices::default_id(&wasapi::Direction::Render);
+        let input = devices::default_id(&wasapi::Direction::Capture);
+        let moved = |opened: &Mutex<Option<String>>, default: &Option<String>| {
+            let opened = opened.lock().unwrap();
+            opened.is_some() && default.is_some() && *opened != *default
+        };
+        for (_, o) in shared.outputs.lock().unwrap().iter().filter(|(id, _)| id.is_none()) {
+            if moved(&o.device_id, &output) {
+                o.reopen.store(true, Ordering::Relaxed);
+            }
+        }
+        for (id, c) in shared.sources.lock().unwrap().iter() {
+            let default = match id.as_str() {
+                profile::DEFAULT_INPUT_ID => &input,
+                profile::DEFAULT_OUTPUT_ID => &output,
+                _ => continue,
+            };
+            if moved(&c.queue.device_id, default) {
+                c.queue.reopen.store(true, Ordering::Relaxed);
+            }
+        }
+        last = Instant::now();
     }
 }
 
@@ -1362,6 +1407,59 @@ mod network_tests {
             assert!(Instant::now() < deadline, "no healthy link: {peer:?}");
             thread::sleep(Duration::from_millis(200));
         }
+    }
+}
+
+#[cfg(test)]
+mod default_device_tests {
+    use super::*;
+    use crate::audio::devices::TEST_DEFAULT_OUTPUT;
+
+    /// Plays a faint tone while the "default output" changes from one device to another, and
+    /// listens on both. Give it two outputs nobody listens to, such as virtual cables:
+    /// `TEST_OUTPUTS="id1 id2" cargo test -- --ignored default_output --nocapture`.
+    #[test]
+    #[ignore = "needs two output devices, and the real port"]
+    fn playing_and_capturing_follow_the_default_output() {
+        let ids = std::env::var("TEST_OUTPUTS").expect("TEST_OUTPUTS");
+        let (first, second) = ids.split_once(' ').unwrap();
+        *TEST_DEFAULT_OUTPUT.lock().unwrap() = Some(first.into());
+        let mut profile = Profile { password: "pw".into(), send_enabled: true, receive_enabled: true, ..Default::default() };
+        profile.sources = vec![profile::SavedDevice { id: profile::DEFAULT_OUTPUT_ID.into(), name: String::new() }];
+        let engine = Engine::start(EngineConfig::from_profile(&profile, false));
+        let listeners = [Capture::start(first.into()), Capture::start(second.into())];
+        // Peak level on each device, and where the engine's own streams are, after two seconds.
+        let measure = || {
+            let mut n = 0u64;
+            let start = Instant::now();
+            let mut peaks = [0.0f32; 2];
+            while start.elapsed() < Duration::from_secs(3) {
+                let due = start.elapsed().as_millis() as u64 * 48;
+                let tone: Vec<f32> = (n..due)
+                    .flat_map(|i| [0.01 * (i as f32 % 48.0 / 48.0 * std::f32::consts::TAU).sin(); 2])
+                    .collect();
+                n = due;
+                write_to_outputs(&engine.shared, (Uuid::nil(), 1), &tone);
+                for (listener, peak) in listeners.iter().zip(&mut peaks) {
+                    let heard: Vec<f32> = listener.queue.samples.lock().unwrap().drain(..).collect();
+                    if start.elapsed() > Duration::from_secs(2) {
+                        *peak = heard.iter().fold(*peak, |p, s| p.max(s.abs()));
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let source = engine.shared.sources.lock().unwrap()[0].1.queue.device_id.lock().unwrap().clone();
+            println!("peaks {peaks:?}, capturing {source:?}");
+            (peaks, source)
+        };
+        let (peaks, source) = measure();
+        assert!(peaks[0] > 0.001 && peaks[1] < 0.0001, "{peaks:?}");
+        assert_eq!(source.as_deref(), Some(first));
+        *TEST_DEFAULT_OUTPUT.lock().unwrap() = Some(second.into());
+        let (peaks, source) = measure();
+        assert!(peaks[1] > 0.001 && peaks[0] < 0.0001, "{peaks:?}");
+        assert_eq!(source.as_deref(), Some(second));
+        *TEST_DEFAULT_OUTPUT.lock().unwrap() = None;
     }
 }
 

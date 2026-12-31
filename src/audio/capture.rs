@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
+use super::devices::default_device;
 use super::problem::describe;
 
 /// Samples (interleaved stereo) waiting to be mixed into the outgoing stream.
@@ -20,6 +21,10 @@ pub struct SourceQueue {
     /// The name of the device it captures, or tried to; `None` for other programs.
     pub device: Mutex<Option<String>>,
     pub running: AtomicBool,
+    /// The id of the device it captures, which for a default one is whichever that was.
+    pub device_id: Mutex<Option<String>>,
+    /// Set to open the device again: the default one is another one now.
+    pub reopen: AtomicBool,
     /// Milliseconds of delay the device adds on its way in (its period).
     pub latency_ms: Mutex<f32>,
 }
@@ -39,6 +44,8 @@ impl Capture {
             error: Mutex::new(None),
             device: Mutex::new(None),
             running: AtomicBool::new(false),
+            device_id: Mutex::new(None),
+            reopen: AtomicBool::new(false),
             latency_ms: Mutex::new(10.0),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -77,7 +84,7 @@ impl Drop for Capture {
     }
 }
 
-fn open(device_id: &str, name: &Mutex<Option<String>>) -> Result<AudioClient, String> {
+fn open(device_id: &str, queue: &SourceQueue) -> Result<AudioClient, String> {
     if device_id == crate::profile::OTHER_PROGRAMS_ID {
         // Windows' process loopback; `false` means everything except this process and its children.
         return AudioClient::new_application_loopback_client(std::process::id(), false)
@@ -85,17 +92,19 @@ fn open(device_id: &str, name: &Mutex<Option<String>>) -> Result<AudioClient, St
     }
     let enumerator = DeviceEnumerator::new().map_err(|e| describe("looking for it", &e))?;
     let device = match device_id {
-        crate::profile::DEFAULT_INPUT_ID => enumerator.get_default_device(&Direction::Capture),
-        crate::profile::DEFAULT_OUTPUT_ID => enumerator.get_default_device(&Direction::Render),
+        crate::profile::DEFAULT_INPUT_ID => default_device(&enumerator, &Direction::Capture),
+        crate::profile::DEFAULT_OUTPUT_ID => default_device(&enumerator, &Direction::Render),
         id => enumerator.get_device(id),
     }
     .map_err(|e| describe("looking for it", &e))?;
-    *name.lock().unwrap() = device.get_friendlyname().ok();
+    *queue.device.lock().unwrap() = device.get_friendlyname().ok();
+    *queue.device_id.lock().unwrap() = device.get_id().ok();
     device.get_iaudioclient().map_err(|e| describe("opening it", &e))
 }
 
 fn run(device_id: &str, queue: &SourceQueue, stop: &AtomicBool) -> Result<(), String> {
-    let mut client = open(device_id, &queue.device)?;
+    queue.reopen.store(false, Ordering::Relaxed);
+    let mut client = open(device_id, queue)?;
     let format = WaveFormat::new(32, 32, &SampleType::Float, 48_000, 2, None);
     if let Ok((default_period, _)) = client.get_device_period() {
         *queue.latency_ms.lock().unwrap() = default_period as f32 / 10_000.0;
@@ -113,7 +122,7 @@ fn run(device_id: &str, queue: &SourceQueue, stop: &AtomicBool) -> Result<(), St
 
     let mut bytes = vec![0u8; 48_000 * 8];
     let result = loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || queue.reopen.load(Ordering::Relaxed) {
             break Ok(());
         }
         // Loopback signals nothing while nothing plays, so a timeout is just "no data".
