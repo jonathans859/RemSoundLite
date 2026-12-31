@@ -39,7 +39,7 @@ use crate::protocol::packet::{
     self, AUDIO_PORT, AudioFormat, CODEC_OPUS, CODEC_PCM, CONTROL_STREAM_ID, HEADER_SIZE, HELLO_STREAM_ID, Header,
     MAX_AUDIO_PAYLOAD, PacketType,
 };
-use crate::routes::{self, Link, Network, Route};
+use crate::routes::{self, Link, Network, Pings, Route};
 
 const OPUS_BITRATE: i32 = 192_000;
 const FORMAT_INTERVAL: Duration = Duration::from_millis(250);
@@ -163,6 +163,8 @@ pub struct AddressSnapshot {
     pub link: Link,
     /// It answers our pings.
     pub answers: bool,
+    /// It pings us from here.
+    pub calls: bool,
     /// The one our audio goes to.
     pub in_use: bool,
 }
@@ -279,6 +281,7 @@ struct Shared {
     /// Where audio goes: the address in use of every ticked peer.
     targets: Mutex<Vec<Ipv4Addr>>,
     networks: Mutex<Vec<Network>>,
+    pings: Mutex<Pings>,
     incoming: Mutex<HashMap<Ipv4Addr, (Uuid, Instant)>>,
     sources: Mutex<Vec<(String, Capture)>>,
     outputs: Mutex<Vec<(Option<String>, Output)>>,
@@ -375,6 +378,7 @@ impl Engine {
             peers: Mutex::new(HashMap::new()),
             targets: Mutex::new(Vec::new()),
             networks: Mutex::new(routes::networks()),
+            pings: Mutex::new(Pings::default()),
             incoming: Mutex::new(HashMap::new()),
             sources: Mutex::new(Vec::new()),
             outputs: Mutex::new(Vec::new()),
@@ -524,6 +528,7 @@ impl Engine {
                             address: r.address,
                             link: r.link,
                             answers: r.works(now),
+                            calls: r.calls(now),
                             in_use: state.current == Some(r.address),
                         })
                         .collect();
@@ -691,6 +696,25 @@ fn net_loop(shared: &Shared) {
         };
         let Some(header) = Header::parse(packet) else { continue };
         let payload = &packet[HEADER_SIZE..];
+        // An answer to one of our pings, wherever it seems to come from.
+        if header.packet_type == PacketType::Heartbeat
+            && header.stream_id == CONTROL_STREAM_ID
+            && let Some((packet::HEARTBEAT_PONG, stamp)) = packet::parse_heartbeat(payload)
+        {
+            let now = Instant::now();
+            let Some((peer, pinged, rtt)) = shared.pings.lock().unwrap().answer(stamp, now) else { continue };
+            shared.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+            if let Some(state) = shared.peers.lock().unwrap().get_mut(&peer) {
+                if state.first_pong.is_none() || state.last_pong.is_none_or(|t| now - t >= UNREACHABLE_WINDOW) {
+                    state.first_pong = Some(now);
+                }
+                state.last_pong = Some(now);
+                if let Some(route) = state.routes.iter_mut().find(|r| r.address == pinged) {
+                    route.answered(now, rtt);
+                }
+            }
+            continue;
+        }
         let Some(peer) = peer else {
             // Someone we haven't ticked: answer pings (as RemSound does, so it can see we're
             // here) and note a valid tick proof as a request to connect. Nothing else.
@@ -720,36 +744,16 @@ fn net_loop(shared: &Shared) {
         shared.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
         match header.packet_type {
             PacketType::Heartbeat if header.stream_id == CONTROL_STREAM_ID => {
-                let Some((kind, stamp)) = packet::parse_heartbeat(payload) else { continue };
-                if kind == packet::HEARTBEAT_PING {
-                    if let Some(state) = shared.peers.lock().unwrap().get_mut(&peer)
-                        && let Some(route) = state.routes.iter_mut().find(|r| r.address == address) {
-                            route.called(Instant::now());
-                        }
-                    let mut reply = Vec::with_capacity(HEADER_SIZE + 9);
-                    Header::new(PacketType::Heartbeat, CONTROL_STREAM_ID, header.sequence).write(&mut reply);
-                    packet::write_heartbeat(&mut reply, packet::HEARTBEAT_PONG, stamp);
-                    if socket.send_to(&reply, from).is_ok() {
-                        shared.bytes_sent.fetch_add(reply.len() as u64, Ordering::Relaxed);
+                let Some((packet::HEARTBEAT_PING, stamp)) = packet::parse_heartbeat(payload) else { continue };
+                if let Some(state) = shared.peers.lock().unwrap().get_mut(&peer)
+                    && let Some(route) = state.routes.iter_mut().find(|r| r.address == address) {
+                        route.called(Instant::now());
                     }
-                } else {
-                    let rtt = shared.now_ms() - stamp;
-                    if !(0..10_000).contains(&rtt) {
-                        continue; // someone else's clock (a relay group), not an answer to us
-                    }
-                    let mut peers = shared.peers.lock().unwrap();
-                    if let Some(state) = peers.get_mut(&peer) {
-                        let now = Instant::now();
-                        if state.first_pong.is_none()
-                            || state.last_pong.is_none_or(|t| now - t >= UNREACHABLE_WINDOW)
-                        {
-                            state.first_pong = Some(now);
-                        }
-                        state.last_pong = Some(now);
-                        if let Some(route) = state.routes.iter_mut().find(|r| r.address == address) {
-                            route.answered(now, rtt as u32);
-                        }
-                    }
+                let mut reply = Vec::with_capacity(HEADER_SIZE + 9);
+                Header::new(PacketType::Heartbeat, CONTROL_STREAM_ID, header.sequence).write(&mut reply);
+                packet::write_heartbeat(&mut reply, packet::HEARTBEAT_PONG, stamp);
+                if socket.send_to(&reply, from).is_ok() {
+                    shared.bytes_sent.fetch_add(reply.len() as u64, Ordering::Relaxed);
                 }
             }
             PacketType::AddrCheck => {
@@ -986,11 +990,12 @@ fn timer_loop(shared: &Shared) {
         if last_ping.is_none_or(|t| now - t >= PING_INTERVAL) {
             last_ping = Some(now);
             announcing = shared.announcing();
-            for address in config.peers.iter().flat_map(|p| &p.addresses) {
+            for (peer, address) in config.peers.iter().flat_map(|p| p.addresses.iter().map(|a| (p.id, a))) {
                 ping_sequence = ping_sequence.wrapping_add(1);
+                let stamp = shared.pings.lock().unwrap().send(shared.now_ms(), peer, *address, Instant::now());
                 let mut ping = Vec::with_capacity(HEADER_SIZE + 9);
                 Header::new(PacketType::Heartbeat, CONTROL_STREAM_ID, ping_sequence).write(&mut ping);
-                packet::write_heartbeat(&mut ping, packet::HEARTBEAT_PING, shared.now_ms());
+                packet::write_heartbeat(&mut ping, packet::HEARTBEAT_PING, stamp);
                 shared.send_to(&socket, &ping, *address);
             }
         }

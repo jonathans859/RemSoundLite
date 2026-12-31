@@ -649,7 +649,7 @@ mod tests {
             peers: vec![PeerSnapshot {
                 id: hermes.id,
                 name: "hermes".into(),
-                addresses: vec![AddressSnapshot { address: ip(1), link: Link::Local, answers: true, in_use: true }],
+                addresses: vec![AddressSnapshot { address: ip(1), link: Link::Local, answers: true, calls: true, in_use: true }],
                 connected_for: None,
                 rtt_ms: Some(1),
                 health: Health::Healthy,

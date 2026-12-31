@@ -217,7 +217,11 @@ fn address_lines(peer: &PeerSnapshot) -> String {
             (false, true) => "Also answers at",
             (false, false) => "Not answering at",
         };
-        let line = format!("{what}: {}, {}\n", address.address, address.link.label());
+        let line = if address.calls && !address.answers && !address.in_use {
+            format!("Some of its messages come through another computer or router: {}\n", address.address)
+        } else {
+            format!("{what}: {}, {}\n", address.address, address.link.label())
+        };
         // The one in use first.
         if address.in_use { text.insert_str(0, &line) } else { text.push_str(&line) }
     }
@@ -464,7 +468,7 @@ mod tests {
             idle_peer_details(&saved, None),
             "Machine name: hermes\nAddresses: 100.64.0.20, 192.168.1.20\nConnecting."
         );
-        let address = |address, link, in_use| AddressSnapshot { address, link, answers: true, in_use };
+        let address = |address, link, in_use| AddressSnapshot { address, link, answers: true, calls: true, in_use };
         let peer = PeerSnapshot {
             id: saved.id,
             name: saved.label(),

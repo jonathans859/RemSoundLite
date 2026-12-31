@@ -6,10 +6,16 @@
 //! only what comes from an address it has for us. An older version, or RemSound itself, may have
 //! just our VPN address, and drops what we send to it over the local network. What shows that it
 //! knows us there is that it pings us from there: it only pings the addresses of its own peers.
+//!
+//! Nor does it matter where an answer comes from, only where the ping went. A router on the way
+//! can put its own address on the peer's packets (a Tailscale subnet router does, for a computer
+//! that uses its route even at home). Nothing sent to that address reaches the peer.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
+
+use uuid::Uuid;
 
 /// An address counts as working for this long after its last answer to a ping.
 const WORKING: Duration = Duration::from_secs(3);
@@ -18,6 +24,35 @@ const CALLING: Duration = Duration::from_secs(6);
 /// A better address has to answer this long without a break before audio moves to it, so a
 /// weak Wi-Fi connection doesn't make it jump back and forth.
 const SETTLED: Duration = Duration::from_secs(15);
+
+/// An answer that takes longer than this is no use any more.
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The pings under way, by the time stamp the answer repeats. That is the only part of a ping
+/// every version sends back, so each gets a stamp of its own.
+#[derive(Default)]
+pub struct Pings {
+    sent: HashMap<i64, (Uuid, Ipv4Addr, Instant)>,
+    last_stamp: i64,
+}
+
+impl Pings {
+    /// The stamp for a ping to `address` of `peer`: `clock_ms`, or the next one not used yet.
+    pub fn send(&mut self, clock_ms: i64, peer: Uuid, address: Ipv4Addr, now: Instant) -> i64 {
+        self.sent.retain(|_, (_, _, at)| now.saturating_duration_since(*at) < PING_TIMEOUT);
+        self.last_stamp = clock_ms.max(self.last_stamp + 1);
+        self.sent.insert(self.last_stamp, (peer, address, now));
+        self.last_stamp
+    }
+
+    /// Whom and which address the answered ping went to, and the round-trip time in ms. `None`
+    /// for a stamp that isn't ours (a relay group passes on others') or was answered already.
+    pub fn answer(&mut self, stamp: i64, now: Instant) -> Option<(Uuid, Ipv4Addr, u32)> {
+        let (peer, address, at) = self.sent.remove(&stamp)?;
+        let took = now.saturating_duration_since(at);
+        (took < PING_TIMEOUT).then_some((peer, address, took.as_millis() as u32))
+    }
+}
 
 /// How an address is reached, best first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -124,7 +159,8 @@ impl Route {
         self.last_call = Some(now);
     }
 
-    fn calls(&self, now: Instant) -> bool {
+    /// It pinged us from here lately.
+    pub fn calls(&self, now: Instant) -> bool {
         self.last_call.is_some_and(|t| now.saturating_duration_since(t) < CALLING)
     }
 
@@ -209,6 +245,35 @@ mod tests {
         assert_eq!(choose(&routes, Some(VPN), &none, at(49)), Some(VPN), "the local network is too new");
         answer_every_second(&mut routes[0], start, 50..60);
         assert_eq!(choose(&routes, Some(VPN), &none, at(59)), Some(LAN));
+    }
+
+    #[test]
+    fn an_answer_counts_for_the_address_pinged() {
+        let (peer, now) = (Uuid::new_v4(), Instant::now());
+        let mut pings = Pings::default();
+        let lan = pings.send(500, peer, LAN, now);
+        let vpn = pings.send(500, peer, VPN, now);
+        assert_ne!(lan, vpn, "sent within the same millisecond");
+        let later = now + Duration::from_millis(7);
+        assert_eq!(pings.answer(vpn, later), Some((peer, VPN, 7)));
+        assert_eq!(pings.answer(vpn, later), None, "once only");
+        assert_eq!(pings.answer(12, later), None, "not ours");
+        assert_eq!(pings.answer(lan, now + Duration::from_secs(11)), None, "too late");
+    }
+
+    #[test]
+    fn a_router_that_puts_its_address_on_the_peers_packets_gets_no_audio() {
+        const ROUTER: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 2);
+        let now = Instant::now();
+        let mut routes = [Route::new(VPN, Link::Vpn), Route::new(LAN, Link::Local), Route::new(ROUTER, Link::Local)];
+        // Its pings to our local address arrive from the router; those to our VPN address don't.
+        routes[2].called(now);
+        routes[1].answered(now, 3);
+        let choice = |routes: &[Route]| choose(routes, Some(ROUTER), &HashSet::from([ROUTER, VPN]), now);
+        assert_eq!(choice(&routes), Some(LAN));
+        routes[0].answered(now, 3);
+        routes[0].called(now);
+        assert_eq!(choice(&routes), Some(VPN), "where it surely knows us");
     }
 
     #[test]
