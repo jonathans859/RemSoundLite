@@ -49,8 +49,16 @@ const HEALTHY_WINDOW: Duration = Duration::from_secs(2);
 const UNREACHABLE_WINDOW: Duration = Duration::from_secs(5);
 /// A peer asking to connect is listed this long after its last tick proof (sent every 5 s).
 const INCOMING_WINDOW: Duration = Duration::from_secs(15);
+/// A tick proof before sealing: version, time, instance id.
+const TICK_PROOF_BYTES: usize = 25;
 /// Tick proofs older or newer than this (peers' clocks aren't synchronised) are refused.
 const TICK_PROOF_SKEW_SECS: i64 = 600;
+/// A peer that has ticked us says so every 5 s; after this long without, it hasn't.
+const TICKED_WINDOW: Duration = Duration::from_secs(16);
+/// Sound that stays below this (-80 dB) is silence...
+const SILENCE_PEAK: f32 = 0.0001;
+/// ...and is worth mentioning once it has lasted this long.
+const SILENCE_AFTER: Duration = Duration::from_secs(10);
 /// How often to look at which networks this computer is on.
 const NETWORKS_INTERVAL: Duration = Duration::from_secs(10);
 /// PCM frames remembered as played, so a copy arriving over another address isn't played again.
@@ -168,7 +176,14 @@ pub struct PeerSnapshot {
     /// What the peer last announced it sends us.
     pub their_format: Option<AudioFormat>,
     pub receiving_their_audio: bool,
+    /// Their audio arrives, but there has been nothing to hear in it for a while.
+    pub their_audio_is_silent: bool,
     pub password_mismatch: bool,
+    /// Whether the peer has ticked us: until it does, it ignores our audio and sends none, but
+    /// still answers pings. `None` while it's too early to tell.
+    pub ticked_us: Option<bool>,
+    /// From discovery: whether the peer says it sends audio. `None` when not discovered.
+    pub can_send: Option<bool>,
     /// From discovery: whether the peer says it receives audio. `None` when not discovered.
     pub can_receive: Option<bool>,
 }
@@ -179,6 +194,16 @@ pub struct PeerSnapshot {
 pub struct IncomingPeer {
     pub address: Ipv4Addr,
     pub instance_id: Uuid,
+}
+
+/// A ticked source or output that isn't working.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceProblem {
+    /// As in the profile.
+    pub id: String,
+    /// The device's own name, if Windows gave it: which one "Default output" is, for example.
+    pub device: Option<String>,
+    pub error: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -194,14 +219,17 @@ pub struct Snapshot {
     /// Peers asking to connect: they ticked us, we haven't ticked them.
     pub incoming: Vec<IncomingPeer>,
     pub sources_running: usize,
-    pub source_errors: Vec<String>,
-    pub output_errors: Vec<String>,
+    pub source_errors: Vec<DeviceProblem>,
+    pub outputs_running: usize,
+    pub output_errors: Vec<DeviceProblem>,
     /// The longest output device buffer, in ms.
     pub output_latency_ms: f32,
     /// The jitter buffer in use (the setting, or what auto-tune has made of it).
     pub jitter_ms: u32,
     /// Audio frames went out within the last second.
     pub sending: bool,
+    /// They did, but there has been nothing to hear in them for a while.
+    pub sending_silence: bool,
 }
 
 struct PeerState {
@@ -213,6 +241,10 @@ struct PeerState {
     current: Option<Ipv4Addr>,
     their_format: Option<AudioFormat>,
     last_audio: Option<Instant>,
+    /// When their audio last held any sound, or began to arrive.
+    last_sound: Option<Instant>,
+    /// When the peer last proved that it has ticked us.
+    last_proof: Option<Instant>,
     password_mismatch: bool,
 }
 
@@ -226,6 +258,8 @@ impl PeerState {
             current: None,
             their_format: None,
             last_audio: None,
+            last_sound: None,
+            last_proof: None,
             password_mismatch: false,
         }
     }
@@ -249,6 +283,8 @@ struct Shared {
     bytes_sent: AtomicU64,
     /// Milliseconds since start at which audio last went out.
     last_send_ms: AtomicU64,
+    /// The same for audio that held any sound (or the first audio after a pause).
+    last_sound_ms: AtomicU64,
     tuned_jitter_ms: AtomicU32,
     stop: AtomicBool,
     instance_id: Uuid,
@@ -342,6 +378,7 @@ impl Engine {
             bytes_received: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             last_send_ms: AtomicU64::new(0),
+            last_sound_ms: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             instance_id,
             started: Instant::now(),
@@ -458,6 +495,7 @@ impl Engine {
         let shared = &self.shared;
         let config = shared.config.lock().unwrap().clone();
         let discovered = shared.discovery.peers();
+        let keys_ready = shared.keys.lock().unwrap().as_ref().is_some_and(|(p, _)| *p == config.password);
         let now = Instant::now();
         let peers = {
             let states = shared.peers.lock().unwrap();
@@ -485,16 +523,28 @@ impl Engine {
                         })
                         .collect();
                     let rtt_ms = state.routes.iter().find(|r| state.current == Some(r.address)).and_then(|r| r.rtt_ms);
+                    let connected_for =
+                        state.first_pong.filter(|_| health != Health::Unreachable).map(|t| now - t);
+                    let receiving = state.last_audio.is_some_and(|t| now - t < Duration::from_secs(3));
+                    let ticked_us = match state.last_proof {
+                        _ if receiving => Some(true),
+                        Some(t) if now - t < TICKED_WINDOW => Some(true),
+                        _ if keys_ready && connected_for.is_some_and(|d| d >= TICKED_WINDOW) => Some(false),
+                        _ => None,
+                    };
                     Some(PeerSnapshot {
                         id: target.id,
                         name: target.name.clone(),
                         addresses,
-                        connected_for: state.first_pong.filter(|_| health != Health::Unreachable).map(|t| now - t),
+                        connected_for,
                         rtt_ms: rtt_ms.filter(|_| health != Health::Unreachable),
                         health,
                         their_format: state.their_format.clone(),
-                        receiving_their_audio: state.last_audio.is_some_and(|t| now - t < Duration::from_secs(3)),
+                        receiving_their_audio: receiving,
+                        their_audio_is_silent: receiving && state.last_sound.is_some_and(|t| now - t > SILENCE_AFTER),
                         password_mismatch: state.password_mismatch,
+                        ticked_us,
+                        can_send: found.map(|d| d.can_send),
                         can_receive: found.map(|d| d.can_receive),
                     })
                 })
@@ -506,28 +556,37 @@ impl Engine {
             let errors = sources
                 .iter()
                 .filter(|(_, c)| !c.queue.running.load(Ordering::Relaxed))
-                .filter_map(|(_, c)| c.queue.error.lock().unwrap().clone())
+                .filter_map(|(id, c)| {
+                    let error = c.queue.error.lock().unwrap().clone()?;
+                    Some(DeviceProblem { id: id.clone(), device: c.queue.device.lock().unwrap().clone(), error })
+                })
                 .collect();
             (running, errors)
         };
-        let (output_errors, output_latency_ms) = {
+        let (outputs_running, output_errors, output_latency_ms) = {
             let outputs = shared.outputs.lock().unwrap();
+            let running = outputs.iter().filter(|(_, o)| o.running.load(Ordering::Relaxed)).count();
             let errors = outputs
                 .iter()
                 .filter(|(_, o)| !o.running.load(Ordering::Relaxed))
-                .filter_map(|(_, o)| o.error.lock().unwrap().clone())
+                .filter_map(|(id, o)| {
+                    let error = o.error.lock().unwrap().clone()?;
+                    let id = id.clone().unwrap_or_else(|| profile::DEFAULT_OUTPUT_ID.to_string());
+                    Some(DeviceProblem { id, device: o.device.lock().unwrap().clone(), error })
+                })
                 .collect();
             let latency = outputs.iter().map(|(_, o)| *o.latency_ms.lock().unwrap()).fold(0.0, f32::max);
-            (errors, latency)
+            (running, errors, latency)
         };
-        let last_send = shared.last_send_ms.load(Ordering::Relaxed);
+        let ms_since = |at: &AtomicU64| (shared.now_ms() as u64).saturating_sub(at.load(Ordering::Relaxed));
+        let sending = shared.last_send_ms.load(Ordering::Relaxed) > 0 && ms_since(&shared.last_send_ms) < 1000;
         Snapshot {
             uptime: shared.started.elapsed(),
             bytes_received: shared.bytes_received.load(Ordering::Relaxed),
             bytes_sent: shared.bytes_sent.load(Ordering::Relaxed),
             port_error: shared.port_error.lock().unwrap().clone(),
             discovery_error: shared.discovery.error(),
-            keys_ready: shared.keys.lock().unwrap().as_ref().is_some_and(|(p, _)| *p == config.password),
+            keys_ready,
             peers,
             discovered,
             incoming: {
@@ -542,10 +601,12 @@ impl Engine {
             },
             sources_running,
             source_errors,
+            outputs_running,
             output_errors,
             output_latency_ms,
             jitter_ms: shared.tuned_jitter_ms.load(Ordering::Relaxed),
-            sending: last_send > 0 && (shared.now_ms() as u64).saturating_sub(last_send) < 1000,
+            sending,
+            sending_silence: sending && ms_since(&shared.last_sound_ms) > SILENCE_AFTER.as_millis() as u64,
         }
     }
 }
@@ -718,6 +779,25 @@ fn net_loop(shared: &Shared) {
                 let decoder = if format.codec == CODEC_OPUS { opus::Decoder::new().ok() } else { None };
                 sessions.insert(key, RecvSession::new(format, decoder));
             }
+            PacketType::TickProof => {
+                // It has ticked us too, or its password differs: a proof is the only word of
+                // either from a peer that sends no audio.
+                let Some(keys) = shared.keys() else { continue };
+                if payload.len() != TICK_PROOF_BYTES + OVERHEAD {
+                    continue;
+                }
+                if opener.as_ref().is_none_or(|(fp, _)| *fp != keys.fingerprint) {
+                    opener = Some((keys.fingerprint, Opener::new(&keys.key)));
+                    seen_proofs.clear();
+                }
+                let opens = opener.as_ref().unwrap().1.open(payload).is_some();
+                if let Some(state) = shared.peers.lock().unwrap().get_mut(&peer) {
+                    state.password_mismatch = !opens;
+                    if opens {
+                        state.last_proof = Some(Instant::now());
+                    }
+                }
+            }
             PacketType::Audio => {
                 if !config_receive {
                     continue;
@@ -729,18 +809,27 @@ fn net_loop(shared: &Shared) {
                     opener = Some((keys.fingerprint, Opener::new(&keys.key)));
                 }
                 let opener = &opener.as_ref().unwrap().1;
+                let mut sound = false;
                 let decoded = if session.format.codec == CODEC_OPUS {
                     decode_opus(session, header.sequence, payload, opener, &mut pcm, |samples| {
+                        sound |= has_sound(samples);
                         write_to_outputs(shared, key, samples)
                     })
                 } else {
                     decode_pcm(session, payload, opener, &mut pcm)
-                        .map(|_| write_to_outputs(shared, key, &pcm))
+                        .map(|_| {
+                            sound = has_sound(&pcm);
+                            write_to_outputs(shared, key, &pcm)
+                        })
                         .is_some()
                 };
                 if decoded
                     && let Some(state) = shared.peers.lock().unwrap().get_mut(&peer) {
-                        state.last_audio = Some(Instant::now());
+                        let now = Instant::now();
+                        if sound || state.last_audio.is_none_or(|t| now - t > Duration::from_secs(3)) {
+                            state.last_sound = Some(now);
+                        }
+                        state.last_audio = Some(now);
                     }
             }
             _ => {}
@@ -753,7 +842,7 @@ fn net_loop(shared: &Shared) {
 /// could make us stream to whoever replayed it.
 fn check_tick_proof(opener: &Opener, payload: &[u8], seen: &mut HashSet<[u8; 12]>) -> Option<Uuid> {
     let plain = opener.open(payload)?;
-    if plain.len() != 25 || plain[0] != 1 {
+    if plain.len() != TICK_PROOF_BYTES || plain[0] != 1 {
         return None;
     }
     let sent = i64::from_le_bytes(plain[1..9].try_into().ok()?);
@@ -769,6 +858,10 @@ fn check_tick_proof(opener: &Opener, payload: &[u8], seen: &mut HashSet<[u8; 12]
         return None;
     }
     Some(Uuid::from_bytes(plain[9..25].try_into().ok()?))
+}
+
+fn has_sound(samples: &[f32]) -> bool {
+    samples.iter().any(|s| s.abs() > SILENCE_PEAK)
 }
 
 fn write_to_outputs(shared: &Shared, key: StreamKey, samples: &[f32]) {
@@ -1097,6 +1190,9 @@ fn sender_loop(shared: &Shared) {
         }
 
         // How many frames the system clock says are due since the stream started.
+        if clock.is_none() {
+            shared.last_sound_ms.store(shared.now_ms() as u64, Ordering::Relaxed);
+        }
         let (start, mixed) = clock.get_or_insert((now, 0));
         let due_total = (now - *start).as_micros() as u64 * 48 / 1000;
         let mut due = due_total.saturating_sub(*mixed) as usize;
@@ -1115,6 +1211,9 @@ fn sender_loop(shared: &Shared) {
         for (id, capture) in shared.sources.lock().unwrap().iter() {
             let mut queue = capture.queue.samples.lock().unwrap();
             readers.entry(id.clone()).or_default().read_into(&mut queue, &mut mix, now);
+        }
+        if has_sound(&mix) {
+            shared.last_sound_ms.store(shared.now_ms() as u64, Ordering::Relaxed);
         }
         accumulator.extend_from_slice(&mix);
 
@@ -1255,7 +1354,8 @@ mod network_tests {
             let snapshot = engine.snapshot();
             assert!(snapshot.port_error.is_none(), "{:?}", snapshot.port_error);
             let peer = &snapshot.peers[0];
-            if peer.health == Health::Healthy && peer.rtt_ms.is_some() && snapshot.keys_ready {
+            if peer.health == Health::Healthy && peer.rtt_ms.is_some() && peer.ticked_us == Some(true) {
+                assert!(snapshot.keys_ready && !peer.password_mismatch);
                 assert!(snapshot.bytes_sent > 0 && snapshot.bytes_received > 0);
                 break;
             }

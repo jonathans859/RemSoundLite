@@ -5,5 +5,6 @@ pub mod devices;
 pub mod jitter;
 pub mod opus;
 pub mod priority;
+pub mod problem;
 pub mod reader;
 pub mod render;

@@ -11,6 +11,7 @@ use uuid::Uuid;
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
 use super::jitter::{BufferParams, PlayoutBuffer};
+use super::problem::describe;
 
 /// One incoming stream: which peer sent it (from whatever address) and which stream id it carried.
 pub type StreamKey = (Uuid, u16);
@@ -49,6 +50,8 @@ impl OutputMix {
 pub struct Output {
     pub mix: Arc<Mutex<OutputMix>>,
     pub error: Arc<Mutex<Option<String>>>,
+    /// The name of the device it plays on, or tried to.
+    pub device: Arc<Mutex<Option<String>>>,
     pub running: Arc<AtomicBool>,
     /// The device's own share of the delay: its shared-mode buffer.
     pub latency_ms: Arc<Mutex<f32>>,
@@ -61,17 +64,19 @@ impl Output {
     pub fn start(device_id: Option<String>, params: BufferParams) -> Self {
         let mix = Arc::new(Mutex::new(OutputMix { streams: HashMap::new(), params, volume: 1.0 }));
         let error = Arc::new(Mutex::new(None));
+        let device = Arc::new(Mutex::new(None));
         let running = Arc::new(AtomicBool::new(false));
         let latency_ms = Arc::new(Mutex::new(20.0));
         let stop = Arc::new(AtomicBool::new(false));
-        let (m, e, r, l, s) = (mix.clone(), error.clone(), running.clone(), latency_ms.clone(), stop.clone());
+        let (m, e, d) = (mix.clone(), error.clone(), device.clone());
+        let (r, l, s) = (running.clone(), latency_ms.clone(), stop.clone());
         let thread = thread::Builder::new()
             .name("render".into())
             .spawn(move || {
                 let _ = wasapi::initialize_mta();
                 let _priority = super::priority::AudioPriority::for_this_thread();
                 while !s.load(Ordering::Relaxed) {
-                    if let Err(message) = run(device_id.as_deref(), &m, &r, &l, &s) {
+                    if let Err(message) = run(device_id.as_deref(), &d, &m, &r, &l, &s) {
                         r.store(false, Ordering::Relaxed);
                         *e.lock().unwrap() = Some(message);
                         for _ in 0..10 {
@@ -85,7 +90,7 @@ impl Output {
                 r.store(false, Ordering::Relaxed);
             })
             .expect("spawning the render thread");
-        Self { mix, error, running, latency_ms, stop, thread: Some(thread) }
+        Self { mix, error, device, running, latency_ms, stop, thread: Some(thread) }
     }
 }
 
@@ -100,28 +105,30 @@ impl Drop for Output {
 
 fn run(
     device_id: Option<&str>,
+    name: &Mutex<Option<String>>,
     mix: &Mutex<OutputMix>,
     running: &AtomicBool,
     latency_ms: &Mutex<f32>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
-    let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
+    let enumerator = DeviceEnumerator::new().map_err(|e| describe("looking for it", &e))?;
     let device = match device_id {
         Some(id) => enumerator.get_device(id),
         None => enumerator.get_default_device(&Direction::Render),
     }
-    .map_err(|e| format!("output device not available: {e}"))?;
-    let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
+    .map_err(|e| describe("looking for it", &e))?;
+    *name.lock().unwrap() = device.get_friendlyname().ok();
+    let mut client = device.get_iaudioclient().map_err(|e| describe("opening it", &e))?;
     let format = WaveFormat::new(32, 32, &SampleType::Float, 48_000, 2, None);
     let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 200_000 };
     client
         .initialize_client(&format, &Direction::Render, &mode)
-        .map_err(|e| format!("could not open the output device: {e}"))?;
-    let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
-    let render = client.get_audiorenderclient().map_err(|e| e.to_string())?;
-    let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
+        .map_err(|e| describe("setting it up", &e))?;
+    let event = client.set_get_eventhandle().map_err(|e| describe("setting it up", &e))?;
+    let render = client.get_audiorenderclient().map_err(|e| describe("setting it up", &e))?;
+    let buffer_frames = client.get_buffer_size().map_err(|e| describe("setting it up", &e))?;
     *latency_ms.lock().unwrap() = buffer_frames as f32 * 1000.0 / 48_000.0;
-    client.start_stream().map_err(|e| e.to_string())?;
+    client.start_stream().map_err(|e| describe("starting it", &e))?;
     running.store(true, Ordering::Relaxed);
 
     let mut samples: Vec<f32> = Vec::with_capacity(buffer_frames as usize * 2);
@@ -136,7 +143,7 @@ fn run(
         }
         let frames = match client.get_available_space_in_frames() {
             Ok(frames) => frames as usize,
-            Err(e) => break Err(format!("playback stopped: {e}")),
+            Err(e) => break Err(describe("playing", &e)),
         };
         if frames == 0 {
             continue;
@@ -159,7 +166,7 @@ fn run(
             bytes.extend_from_slice(&(sample * gain).clamp(-1.0, 1.0).to_le_bytes());
         }
         if let Err(e) = render.write_to_device(frames, &bytes, None) {
-            break Err(format!("playback stopped: {e}"));
+            break Err(describe("playing", &e));
         }
     };
     let _ = client.stop_stream();

@@ -9,11 +9,11 @@ use std::fmt::Write;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use crate::engine::{Health, PeerSnapshot, Snapshot};
+use crate::engine::{DeviceProblem, Health, PeerSnapshot, Snapshot};
 use crate::peers::Computer;
-use crate::profile::{Codec, Profile, SavedPeer};
+use crate::profile::{Codec, Profile, SavedDevice, SavedPeer};
 use crate::service::Firewall;
-use crate::protocol::packet::{AudioFormat, CODEC_OPUS};
+use crate::protocol::packet::{AudioFormat, CODEC_OPUS, CODEC_PCM};
 
 pub fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
@@ -63,24 +63,108 @@ fn format_description(format: &AudioFormat) -> String {
     format!("{codec} at {} Hz, {ms:.1} ms packets", format.sample_rate)
 }
 
-/// What we put on the wire for every ticked peer.
-pub fn sending_description(profile: &Profile, snapshot: &Snapshot) -> String {
+/// Why nothing of ours goes to anyone, if that's so: a sentence that says what to do.
+fn not_sending(profile: &Profile, snapshot: &Snapshot) -> Option<&'static str> {
     if !profile.send_enabled {
-        return "nothing (Send my audio is off)".into();
+        Some("Send my audio is off here.")
+    } else if profile.password.is_empty() {
+        Some("No password is set here.")
+    } else if profile.sources.is_empty() {
+        Some("No source is ticked on the Audio tab here.")
+    } else if snapshot.sources_running == 0 && !snapshot.source_errors.is_empty() {
+        Some("The source ticked here isn't working, see Problems in the status.")
+    } else if !snapshot.sending {
+        Some("It's still starting.")
+    } else {
+        None
     }
-    if profile.password.is_empty() {
-        return "nothing yet (set a password first)".into();
+}
+
+/// Why nothing that arrives can be heard here, if that's so.
+fn not_playing(profile: &Profile, snapshot: &Snapshot) -> Option<&'static str> {
+    if !profile.receive_enabled {
+        Some("Receive audio is off here.")
+    } else if profile.outputs.is_empty() {
+        Some("No output is ticked on the Audio tab here.")
+    } else if snapshot.outputs_running == 0 && !snapshot.output_errors.is_empty() {
+        Some("The sound output here isn't working, see Problems in the status.")
+    } else if profile.volume == 0 {
+        Some("The volume is 0 here.")
+    } else {
+        None
     }
-    if profile.sources.is_empty() {
-        return "nothing (no source is ticked on the Audio tab)".into();
+}
+
+fn is_connected(peer: &PeerSnapshot) -> bool {
+    matches!(peer.health, Health::Healthy | Health::Stale)
+}
+
+const NOT_ANSWERING: &str = "It doesn't answer. Check that it's on, that RemSound is running there, and that its firewall lets it through.";
+const NOT_TICKED: &str = "It doesn't seem to have ticked this computer. Tick it in the peers list there.";
+const PASSWORDS_DIFFER: &str = "The passwords differ. Set the same one on both computers.";
+
+/// Whether you get to hear a peer that is connected, and if not, every reason why.
+/// The answer, then a remark that comes and goes with the sound and so isn't part of a key.
+fn receiving(profile: &Profile, snapshot: &Snapshot, peer: &PeerSnapshot) -> (String, &'static str) {
+    if peer.password_mismatch {
+        return (format!("no. {PASSWORDS_DIFFER}"), "");
     }
-    if snapshot.sources_running == 0 {
-        return "nothing (the ticked sources could not be opened)".into();
+    let mut reasons: Vec<&str> = not_playing(profile, snapshot).into_iter().collect();
+    // With Receive audio off, what arrives isn't looked at, so nothing is known about it.
+    if !peer.receiving_their_audio && profile.receive_enabled {
+        let unknown_codec = peer.their_format.as_ref().is_some_and(|f| f.codec != CODEC_OPUS && f.codec != CODEC_PCM);
+        reasons.push(match (peer.ticked_us, peer.can_send) {
+            (Some(false), Some(false)) => {
+                "It doesn't seem to have ticked this computer, and its Send my audio is off. Turn both on there."
+            }
+            (Some(false), _) => NOT_TICKED,
+            (_, Some(false)) => "Its Send my audio is off. Turn it on there.",
+            _ if unknown_codec => "It sends in a format RemSoundLite can't play. Choose another codec there.",
+            (None, _) => "Nothing has arrived from it yet.",
+            (Some(true), _) => {
+                "It sends nothing. Check there that Send my audio is on and that a source is ticked and working."
+            }
+        });
     }
+    if !reasons.is_empty() {
+        return (format!("no. {}", reasons.join(" ")), "");
+    }
+    let format = peer.their_format.as_ref().map(|f| format!(", {}", format_description(f))).unwrap_or_default();
+    let silent = if peer.their_audio_is_silent { " It's silent: nothing is playing there at the moment." } else { "" };
+    (format!("yes{format}."), silent)
+}
+
+/// Whether our audio goes to a connected peer and is played there, as far as it can be known.
+fn sending(profile: &Profile, snapshot: &Snapshot, peer: &PeerSnapshot) -> (String, &'static str) {
+    if peer.password_mismatch {
+        return (format!("no. {PASSWORDS_DIFFER}"), "");
+    }
+    let mut reasons: Vec<&str> = not_sending(profile, snapshot).into_iter().collect();
+    if peer.ticked_us == Some(false) {
+        reasons.push(NOT_TICKED);
+    }
+    if peer.can_receive == Some(false) {
+        reasons.push("Its Receive audio is off. Turn it on there.");
+    }
+    if !reasons.is_empty() {
+        return (format!("no. {}", reasons.join(" ")), "");
+    }
+    let what = format!("yes, {}, {}.", plural(snapshot.sources_running, "source", "sources"), profile.codec.short_name());
+    let silent = if snapshot.sending_silence { " It's silent: nothing is playing on what you send." } else { "" };
+    (what, silent)
+}
+
+/// `Sound output "Default output" (Speakers) isn't working: ...`
+fn device_problem(what: &str, ticked: &[SavedDevice], problem: &DeviceProblem) -> String {
+    let name = ticked.iter().find(|d| d.id == problem.id).map(|d| d.name.as_str()).filter(|n| !n.is_empty());
+    let name = match (name, problem.device.as_deref()) {
+        (Some(name), Some(device)) if name != device => format!("{name}, {device},"),
+        (Some(name), _) | (None, Some(name)) => name.to_string(),
+        (None, None) => "you ticked".to_string(),
+    };
     format!(
-        "{} on WASAPI at 48000 Hz, {}",
-        plural(snapshot.sources_running, "device", "devices"),
-        profile.codec.short_name()
+        "The {what} {name} isn't working: {}. It's tried again every second. If that doesn't help, tick another {what} on the Audio tab.",
+        problem.error
     )
 }
 
@@ -159,38 +243,23 @@ pub fn peer_details(saved: &SavedPeer, peer: &PeerSnapshot, profile: &Profile, s
             let _ = writeln!(text, "Link: {}", health_word(health));
         }
     }
-    let sending = sending_description(profile, snapshot);
-    let _ = writeln!(text, "Sending: {sending}");
-    let receiving = match peer.can_receive {
-        Some(true) => "yes",
-        Some(false) => "no, its Receive audio is off",
-        None => "unknown, it isn't announcing itself on the network",
-    };
-    let _ = writeln!(text, "Receiving your audio: {receiving}");
-    let theirs = if peer.password_mismatch {
-        "no, its password differs from yours".to_string()
-    } else if let Some(format) = &peer.their_format {
-        let description = format_description(format);
-        if !profile.receive_enabled {
-            format!("{description}, not played (Receive audio is off)")
-        } else if peer.receiving_their_audio {
-            format!("{description}, playing")
-        } else {
-            format!("{description}, but no audio is arriving")
-        }
+    let (mut to, mut from) = (String::new(), String::new());
+    if is_connected(peer) {
+        let (answer, silent) = receiving(profile, snapshot, peer);
+        let _ = write!(text, "Receiving its audio: {answer}{silent}");
+        from = answer;
+        let (answer, silent) = sending(profile, snapshot, peer);
+        let _ = write!(text, "\nSending it your audio: {answer}{silent}");
+        to = answer;
     } else {
-        "nothing".to_string()
-    };
-    let _ = write!(text, "Their audio: {theirs}");
+        text.push_str(NOT_ANSWERING);
+    }
     let in_use = peer.addresses.iter().find(|a| a.in_use).map(|a| a.address);
     let key = format!(
-        "{}|{in_use:?}{}|{}|{}|{}|{}|{}",
+        "{}|{in_use:?}{}|{}|{to}|{from}|{}",
         names(saved),
         peer.addresses.len(),
         health_word(peer.health),
-        sending,
-        receiving,
-        theirs,
         peer.connected_for.map(|d| d.as_secs() / 60).unwrap_or(u64::MAX)
     );
     (text, key)
@@ -259,45 +328,34 @@ pub fn connection_status(
         let _ = writeln!(text, "Connected to {}.", plural(connected.len(), "peer", "peers"));
     }
     for peer in &snapshot.peers {
-        match (peer.health, peer_total_ms(peer, snapshot)) {
-            _ if peer.password_mismatch => {
-                let _ = writeln!(text, "  {}: password differs from yours", peer.name);
+        let name = &peer.name;
+        let _ = write!(key, "{name}:{}:{};", health_word(peer.health), peer.password_mismatch);
+        if !is_connected(peer) {
+            let _ = writeln!(text, "{name}: {}", health_word(peer.health));
+            if peer.health == Health::Unreachable {
+                let _ = writeln!(text, "{NOT_ANSWERING}");
             }
-            (Health::Healthy | Health::Stale, Some(total)) => {
-                let _ = writeln!(
-                    text,
-                    "  {}: ping {} ms, total latency about {:.0} ms",
-                    peer.name,
-                    peer.rtt_ms.unwrap_or(0),
-                    total
-                );
-            }
-            (health, _) => {
-                let _ = writeln!(text, "  {}: {}", peer.name, health_word(health));
-            }
+            continue;
         }
-        let _ = write!(key, "{}:{}:{};", peer.name, health_word(peer.health), peer.password_mismatch);
+        let _ = write!(text, "{name}: ping {} ms", peer.rtt_ms.unwrap_or(0));
+        // Of what you hear: without any audio there is no delay to speak of.
+        if let Some(total) = peer_total_ms(peer, snapshot).filter(|_| peer.receiving_their_audio) {
+            let _ = write!(text, ", total latency about {total:.0} ms");
+        }
+        let (from, from_silent) = receiving(profile, snapshot, peer);
+        let (to, to_silent) = sending(profile, snapshot, peer);
+        let _ = writeln!(text, "\nReceiving from {name}: {from}{from_silent}");
+        let _ = writeln!(text, "Sending to {name}: {to}{to_silent}");
+        let _ = write!(key, "{from}:{to};");
     }
-    let _ = writeln!(text, "Uptime: {}.", duration_long(snapshot.uptime));
-    let _ = writeln!(
-        text,
-        "Receiving {}; sending {}.",
-        kilobytes(rates.received_per_second),
-        kilobytes(rates.sent_per_second)
-    );
-    let _ = writeln!(
-        text,
-        "Total received {}; sent {}.",
-        megabytes(snapshot.bytes_received),
-        megabytes(snapshot.bytes_sent)
-    );
-    let _ = write!(text, "CPU usage {:.0}% and memory {}.", cpu_percent, megabytes(memory_bytes));
 
     let mut problems = Vec::new();
+    // Worth knowing, but not why something fails.
+    let mut notes = Vec::new();
     if profile.password.is_empty() {
         problems.push("Set a password on this tab: audio is always encrypted, so nothing is sent or played without one.".to_string());
     } else if !snapshot.keys_ready {
-        problems.push("Preparing the password\u{2026}".to_string());
+        notes.push("Preparing the password\u{2026}".to_string());
     }
     match firewall {
         Firewall::Blocked => problems.push(
@@ -305,7 +363,7 @@ pub fn connection_status(
              Use File, Allow through Windows Firewall."
                 .to_string(),
         ),
-        Firewall::NoRule => problems.push(
+        Firewall::NoRule => notes.push(
             "Windows Firewall has no rule for RemSoundLite yet. If peers can't reach it, use File, Allow through \
              Windows Firewall."
                 .to_string(),
@@ -313,7 +371,7 @@ pub fn connection_status(
         Firewall::Allowed | Firewall::Unknown => {}
     }
     if let Some(update) = update {
-        problems.push(format!("{update} Use File, Check for updates to install it."));
+        notes.push(format!("{update} Use File, Check for updates to install it."));
     }
     if profile.receive_enabled && profile.outputs.is_empty() {
         problems.push("Receive audio is on, but no output is ticked on the Audio tab.".to_string());
@@ -324,16 +382,35 @@ pub fn connection_status(
     if let Some(e) = &snapshot.discovery_error {
         problems.push(format!("Peer discovery is off: {e}."));
     }
-    for e in &snapshot.source_errors {
-        problems.push(format!("A source could not be opened: {e}."));
+    for problem in &snapshot.output_errors {
+        problems.push(device_problem("output", &profile.outputs, problem));
     }
-    for e in &snapshot.output_errors {
-        problems.push(format!("An output could not be opened: {e}."));
+    for problem in &snapshot.source_errors {
+        problems.push(device_problem("source", &profile.sources, problem));
     }
-    for problem in &problems {
-        let _ = write!(text, "\n{problem}");
-        key.push_str(problem);
+    // Before the numbers: what's wrong is what you came for.
+    if !problems.is_empty() {
+        text.push_str("Problems:\n");
     }
+    for line in problems.iter().chain(&notes) {
+        let _ = writeln!(text, "{line}");
+        key.push_str(line);
+    }
+
+    let _ = writeln!(text, "Uptime: {}.", duration_long(snapshot.uptime));
+    let _ = writeln!(
+        text,
+        "Network traffic: receiving {}, sending {}.",
+        kilobytes(rates.received_per_second),
+        kilobytes(rates.sent_per_second)
+    );
+    let _ = writeln!(
+        text,
+        "Total received {}; sent {}.",
+        megabytes(snapshot.bytes_received),
+        megabytes(snapshot.bytes_sent)
+    );
+    let _ = write!(text, "CPU usage {:.0}% and memory {}.", cpu_percent, megabytes(memory_bytes));
     let _ = write!(key, "|{}", connected.len());
     (text, key)
 }
@@ -400,7 +477,10 @@ mod tests {
             health: Health::Healthy,
             their_format: None,
             receiving_their_audio: false,
+            their_audio_is_silent: false,
             password_mismatch: false,
+            ticked_us: Some(true),
+            can_send: Some(true),
             can_receive: Some(true),
         };
         let (text, _) = peer_details(&saved, &peer, &Profile::default(), &Snapshot::default());
@@ -413,6 +493,95 @@ mod tests {
                 "Also answers at: 100.64.0.20, VPN",
             ]
         );
+    }
+
+    fn connected_peer() -> PeerSnapshot {
+        PeerSnapshot {
+            id: uuid::Uuid::nil(),
+            name: "STUDIO".into(),
+            addresses: Vec::new(),
+            connected_for: Some(Duration::from_secs(43)),
+            rtt_ms: Some(3),
+            health: Health::Healthy,
+            their_format: None,
+            receiving_their_audio: false,
+            their_audio_is_silent: false,
+            password_mismatch: false,
+            ticked_us: Some(true),
+            can_send: Some(true),
+            can_receive: Some(true),
+        }
+    }
+
+    fn status(profile: &Profile, snapshot: &Snapshot) -> (String, String) {
+        let rates = Rates { received_per_second: 100.0, sent_per_second: 100.0 };
+        connection_status(profile, snapshot, &rates, 0.0, 35_700_000, Firewall::Allowed, None)
+    }
+
+    #[test]
+    fn status_gives_every_reason_for_silence_before_the_numbers() {
+        let profile = Profile {
+            password: "pw".into(),
+            send_enabled: false,
+            receive_enabled: true,
+            outputs: vec![SavedDevice { id: "x".into(), name: "Headphones (USB)".into() }],
+            ..Default::default()
+        };
+        let snapshot = Snapshot {
+            keys_ready: true,
+            peers: vec![PeerSnapshot { ticked_us: Some(false), can_send: None, can_receive: None, ..connected_peer() }],
+            output_errors: vec![DeviceProblem {
+                id: "x".into(),
+                device: Some("Headphones (USB)".into()),
+                error: "it isn't connected (0x88890004 while opening it)".into(),
+            }],
+            ..Default::default()
+        };
+        let (text, _) = status(&profile, &snapshot);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[..7],
+            [
+                "Connected to 1 peer.",
+                "STUDIO: ping 3 ms",
+                "Receiving from STUDIO: no. The sound output here isn't working, see Problems in the status. It doesn't seem to have ticked this computer. Tick it in the peers list there.",
+                "Sending to STUDIO: no. Send my audio is off here. It doesn't seem to have ticked this computer. Tick it in the peers list there.",
+                "Problems:",
+                "The output Headphones (USB) isn't working: it isn't connected (0x88890004 while opening it). It's tried again every second. If that doesn't help, tick another output on the Audio tab.",
+                "Uptime: 0 seconds.",
+            ]
+        );
+    }
+
+    #[test]
+    fn status_of_a_working_link_mentions_silence_without_disturbing_a_reader() {
+        let profile = Profile {
+            password: "pw".into(),
+            send_enabled: true,
+            receive_enabled: true,
+            sources: vec![SavedDevice { id: "s".into(), name: "Mic".into() }],
+            outputs: vec![SavedDevice::default_output()],
+            ..Default::default()
+        };
+        let playing = PeerSnapshot { receiving_their_audio: true, ..connected_peer() };
+        let mut snapshot = Snapshot {
+            keys_ready: true,
+            sources_running: 1,
+            outputs_running: 1,
+            sending: true,
+            peers: vec![playing],
+            ..Default::default()
+        };
+        let (text, key) = status(&profile, &snapshot);
+        assert!(text.contains("total latency about"), "{text}");
+        assert!(text.contains("Receiving from STUDIO: yes.\nSending to STUDIO: yes, 1 source"), "{text}");
+        assert!(!text.contains("Problems") && !text.contains("silent"), "{text}");
+
+        snapshot.peers[0].their_audio_is_silent = true;
+        snapshot.sending_silence = true;
+        let (text, quiet_key) = status(&profile, &snapshot);
+        assert_eq!(text.matches("It's silent").count(), 2, "{text}");
+        assert_eq!(key, quiet_key);
     }
 
     #[test]

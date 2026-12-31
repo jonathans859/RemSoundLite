@@ -61,6 +61,8 @@ fn saved_state(peer: &SavedPeer, computer: Option<&Computer>, snapshot: &Snapsho
     };
     match now.health {
         _ if now.password_mismatch => "password differs from yours".to_string(),
+        // It answers pings even so, but neither sends us anything nor plays what we send.
+        Health::Healthy | Health::Stale if now.ticked_us == Some(false) => "answers, but hasn't ticked you".to_string(),
         Health::Healthy | Health::Stale => match now.addresses.iter().find(|a| a.in_use) {
             Some(address) => format!("connected, {}", address.link.label()),
             None => "connected".to_string(),
@@ -653,7 +655,10 @@ mod tests {
                 health: Health::Healthy,
                 their_format: None,
                 receiving_their_audio: false,
+                their_audio_is_silent: false,
                 password_mismatch: false,
+                ticked_us: Some(true),
+                can_send: None,
                 can_receive: None,
             }],
             ..Default::default()

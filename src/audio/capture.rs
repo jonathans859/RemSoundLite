@@ -11,10 +11,14 @@ use std::time::Duration;
 
 use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
+use super::problem::describe;
+
 /// Samples (interleaved stereo) waiting to be mixed into the outgoing stream.
 pub struct SourceQueue {
     pub samples: Mutex<VecDeque<f32>>,
     pub error: Mutex<Option<String>>,
+    /// The name of the device it captures, or tried to; `None` for other programs.
+    pub device: Mutex<Option<String>>,
     pub running: AtomicBool,
     /// Milliseconds of delay the device adds on its way in (its period).
     pub latency_ms: Mutex<f32>,
@@ -33,6 +37,7 @@ impl Capture {
         let queue = Arc::new(SourceQueue {
             samples: Mutex::new(VecDeque::new()),
             error: Mutex::new(None),
+            device: Mutex::new(None),
             running: AtomicBool::new(false),
             latency_ms: Mutex::new(10.0),
         });
@@ -72,24 +77,25 @@ impl Drop for Capture {
     }
 }
 
-fn open(device_id: &str) -> Result<AudioClient, String> {
+fn open(device_id: &str, name: &Mutex<Option<String>>) -> Result<AudioClient, String> {
     if device_id == crate::profile::OTHER_PROGRAMS_ID {
         // Windows' process loopback; `false` means everything except this process and its children.
         return AudioClient::new_application_loopback_client(std::process::id(), false)
-            .map_err(|e| format!("could not capture the other programs (needs Windows 10 version 2004 or later): {e}"));
+            .map_err(|e| format!("this needs Windows 10 version 2004 or later: {}", describe("opening it", &e)));
     }
-    let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
+    let enumerator = DeviceEnumerator::new().map_err(|e| describe("looking for it", &e))?;
     let device = match device_id {
         crate::profile::DEFAULT_INPUT_ID => enumerator.get_default_device(&Direction::Capture),
         crate::profile::DEFAULT_OUTPUT_ID => enumerator.get_default_device(&Direction::Render),
         id => enumerator.get_device(id),
     }
-    .map_err(|e| format!("device not available: {e}"))?;
-    device.get_iaudioclient().map_err(|e| e.to_string())
+    .map_err(|e| describe("looking for it", &e))?;
+    *name.lock().unwrap() = device.get_friendlyname().ok();
+    device.get_iaudioclient().map_err(|e| describe("opening it", &e))
 }
 
 fn run(device_id: &str, queue: &SourceQueue, stop: &AtomicBool) -> Result<(), String> {
-    let mut client = open(device_id)?;
+    let mut client = open(device_id, &queue.device)?;
     let format = WaveFormat::new(32, 32, &SampleType::Float, 48_000, 2, None);
     if let Ok((default_period, _)) = client.get_device_period() {
         *queue.latency_ms.lock().unwrap() = default_period as f32 / 10_000.0;
@@ -98,10 +104,10 @@ fn run(device_id: &str, queue: &SourceQueue, stop: &AtomicBool) -> Result<(), St
     // Initializing a render device in the capture direction is what selects loopback.
     client
         .initialize_client(&format, &Direction::Capture, &mode)
-        .map_err(|e| format!("could not open the device: {e}"))?;
-    let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
-    let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
-    client.start_stream().map_err(|e| e.to_string())?;
+        .map_err(|e| describe("setting it up", &e))?;
+    let event = client.set_get_eventhandle().map_err(|e| describe("setting it up", &e))?;
+    let capture = client.get_audiocaptureclient().map_err(|e| describe("setting it up", &e))?;
+    client.start_stream().map_err(|e| describe("starting it", &e))?;
     *queue.error.lock().unwrap() = None;
     queue.running.store(true, Ordering::Relaxed);
 
@@ -123,11 +129,11 @@ fn run(device_id: &str, queue: &SourceQueue, stop: &AtomicBool) -> Result<(), St
                         bytes.resize(needed, 0);
                     }
                 }
-                Err(e) => return Err(format!("capture stopped: {e}")),
+                Err(e) => return Err(describe("capturing", &e)),
             }
             let (frames, info) = match capture.read_from_device(&mut bytes) {
                 Ok(read) => read,
-                Err(e) => return Err(format!("capture stopped: {e}")),
+                Err(e) => return Err(describe("capturing", &e)),
             };
             let count = frames as usize * 2;
             let mut samples = queue.samples.lock().unwrap();
